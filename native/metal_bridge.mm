@@ -41,11 +41,13 @@ struct MMArgTable {
 static constexpr size_t CONST_RING_SIZE = 4 * 1024 * 1024; // 4 MiB total (1 MiB per rotating CMD_RING slot)
 static constexpr int CMD_RING = 4; // Rotating (allocator, cmdbuf, const_slice) slots prevent Metal 4 async races
 static constexpr size_t CONST_SLOT_SIZE = CONST_RING_SIZE / CMD_RING;
-static constexpr int NUM_BANKS = 3; // 0: layers 0..31 (~168 GiB), 1: layers 32..63 (~163 GiB), 2: dspark (~24 GiB)
+static constexpr int NUM_BANKS = 3;
+static constexpr int MAX_LIBS = 8;
 
 struct MMContext {
     id<MTLDevice> device;
-    id<MTLLibrary> library;
+    id<MTLLibrary> libraries[MAX_LIBS];
+    int num_libraries;
     id<MTL4CommandQueue> queues[NUM_BANKS];
     id<MTLResidencySet> bank_res[NUM_BANKS];
     bool bank_dirty[NUM_BANKS];
@@ -80,14 +82,80 @@ MMContext* mm_init(const char* metallib_path) {
         }
 
         NSError* err = nil;
-        id<MTLLibrary> lib = nil;
+        id<MTLLibrary> libs[MAX_LIBS] = {nil};
+        int num_libs = 0;
         if (metallib_path && metallib_path[0] != '\0') {
-            NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:metallib_path]];
-            lib = [dev newLibraryWithURL:url error:&err];
-            if (!lib) {
-                fprintf(stderr, "[metal] Failed to load metallib '%s': %s\n",
-                        metallib_path, err ? err.localizedDescription.UTF8String : "unknown");
-                return nullptr;
+            NSString* pathStr = [NSString stringWithUTF8String:metallib_path];
+            BOOL isDir = NO;
+            BOOL exists = [[NSFileManager defaultManager] fileExistsAtPath:pathStr isDirectory:&isDir];
+            if (exists && !isDir && [pathStr hasSuffix:@".metallib"]) {
+                NSURL* url = [NSURL fileURLWithPath:pathStr];
+                id<MTLLibrary> lib = [dev newLibraryWithURL:url error:&err];
+                if (lib) {
+                    libs[num_libs++] = lib;
+                }
+            }
+            if (num_libs == 0) {
+                NSString* metalDir = isDir ? pathStr : [[pathStr stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"../metal"];
+                if (![[NSFileManager defaultManager] fileExistsAtPath:[metalDir stringByAppendingPathComponent:@"common.metal"]]) {
+                    metalDir = [[pathStr stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"metal"];
+                }
+                if (![[NSFileManager defaultManager] fileExistsAtPath:[metalDir stringByAppendingPathComponent:@"common.metal"]]) {
+                    metalDir = @"metal";
+                }
+                NSString* cSrc = [NSString stringWithContentsOfFile:[metalDir stringByAppendingPathComponent:@"common.metal"]
+                                                           encoding:NSUTF8StringEncoding error:&err];
+                if (!cSrc) {
+                    fprintf(stderr, "[metal] Failed to read common.metal from %s: %s\n",
+                            metalDir.UTF8String, err ? err.localizedDescription.UTF8String : "unknown");
+                    return nullptr;
+                }
+                NSArray<NSString*>* kFiles = @[
+                    @"kernels_nemochonk.metal",
+                    @"kernels_prefill.metal",
+                    @"kernels_r3.metal",
+                    @"kernels_r4.metal"
+                ];
+                NSMutableArray<NSString*>* activeFiles = [NSMutableArray array];
+                for (NSString* kf in kFiles) {
+                    NSString* p = [metalDir stringByAppendingPathComponent:kf];
+                    if ([[NSFileManager defaultManager] fileExistsAtPath:p]) {
+                        [activeFiles addObject:p];
+                    }
+                }
+                NSUInteger nf = activeFiles.count;
+                if (nf == 0 || nf > (NSUInteger)MAX_LIBS) {
+                    fprintf(stderr, "[metal] No kernel .metal files found in %s\n", metalDir.UTF8String);
+                    return nullptr;
+                }
+                std::vector<id<MTLLibrary>> compiled(nf, nil);
+                std::vector<NSError*> comp_errs(nf, nil);
+                id<MTLLibrary> __strong * compiledPtr = compiled.data();
+                NSError* __strong * errsPtr = comp_errs.data();
+                dispatch_apply(nf, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t idx) {
+                    @autoreleasepool {
+                        NSError* lerr = nil;
+                        NSString* kSrc = [NSString stringWithContentsOfFile:activeFiles[idx]
+                                                                   encoding:NSUTF8StringEncoding error:&lerr];
+                        if (!kSrc) { errsPtr[idx] = lerr; return; }
+                        kSrc = [kSrc stringByReplacingOccurrencesOfString:@"#include \"common.metal\"" withString:cSrc];
+                        MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
+                        opts.languageVersion = (MTLLanguageVersion)((4 << 16) | 1);
+                        opts.mathMode = MTLMathModeFast;
+                        id<MTLLibrary> lib = [dev newLibraryWithSource:kSrc options:opts error:&lerr];
+                        compiledPtr[idx] = lib;
+                        if (!lib) errsPtr[idx] = lerr;
+                    }
+                });
+                for (NSUInteger i = 0; i < nf; ++i) {
+                    if (!compiled[i]) {
+                        fprintf(stderr, "[metal] Failed to compile Metal 4.1 source %s: %s\n",
+                                activeFiles[i].UTF8String,
+                                comp_errs[i] ? comp_errs[i].localizedDescription.UTF8String : "unknown");
+                        return nullptr;
+                    }
+                    libs[num_libs++] = compiled[i];
+                }
             }
         }
 
@@ -148,7 +216,8 @@ MMContext* mm_init(const char* metallib_path) {
 
         MMContext* ctx = new MMContext();
         ctx->device = dev;
-        ctx->library = lib;
+        ctx->num_libraries = num_libs;
+        for (int i = 0; i < MAX_LIBS; ++i) ctx->libraries[i] = libs[i];
         for (int b = 0; b < NUM_BANKS; ++b) {
             ctx->queues[b] = queues[b];
             ctx->bank_res[b] = bank_res[b];
@@ -236,7 +305,8 @@ void mm_destroy(MMContext* ctx) {
         ctx->residency = nil;
         ctx->listener = nil;
         ctx->event = nil;
-        ctx->library = nil;
+        for (int i = 0; i < MAX_LIBS; ++i) ctx->libraries[i] = nil;
+        ctx->num_libraries = 0;
         ctx->device = nil;
         delete ctx;
     }
@@ -438,9 +508,13 @@ int mm_residency_commit(MMContext* ctx) {
 }
 
 MMPipeline* mm_pipeline_create(MMContext* ctx, const char* fn_name) {
-    if (!ctx || !ctx->library || !fn_name) return nullptr;
+    if (!ctx || ctx->num_libraries <= 0 || !fn_name) return nullptr;
     @autoreleasepool {
-        id<MTLFunction> fn = [ctx->library newFunctionWithName:[NSString stringWithUTF8String:fn_name]];
+        NSString* nsName = [NSString stringWithUTF8String:fn_name];
+        id<MTLFunction> fn = nil;
+        for (int i = 0; i < ctx->num_libraries && !fn; ++i) {
+            if (ctx->libraries[i]) fn = [ctx->libraries[i] newFunctionWithName:nsName];
+        }
         if (!fn) {
             fprintf(stderr, "[metal] Function '%s' not found in metallib\n", fn_name);
             return nullptr;
@@ -664,9 +738,16 @@ int mm_cmd_submit_and_wait(MMContext* ctx, MMCommitTiming* timing) {
         uint64_t target = ++ctx->event_counter;
         [ctx->queue commit:cbs count:1];
         [ctx->queue signalEvent:ctx->event value:target];
+        static uint64_t spin_limit_ns = []() -> uint64_t {
+            const char* e = getenv("NEMOCHONK_SPIN_MS");
+            double ms = (e && *e) ? atof(e) : 25.0;
+            if (ms < 0.0) ms = 0.0;
+            if (ms > 200.0) ms = 200.0;
+            return (uint64_t)(ms * 1000000.0);
+        }();
         uint64_t spin_start = monotonic_ns();
         while (ctx->event.signaledValue < target) {
-            if ((monotonic_ns() - spin_start) > 5000000ULL) {
+            if ((monotonic_ns() - spin_start) > spin_limit_ns) {
                 if (![ctx->event waitUntilSignaledValue:target timeoutMS:60000]) {
                     fprintf(stderr, "[metal] FATAL: MTLSharedEvent wait timeout (60s)\n");
                     return -1;

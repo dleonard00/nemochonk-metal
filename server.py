@@ -13,6 +13,7 @@ Features:
 """
 
 import argparse
+import array
 import asyncio
 import ctypes
 import json
@@ -107,6 +108,9 @@ class NemoChonkLib:
         ]
         lib.nemochonk_get_stats.restype = None
 
+        lib.nemochonk_set_qos_interactive.argtypes = []
+        lib.nemochonk_set_qos_interactive.restype = None
+
 
 # ---------------------------------------------------------------------------
 # Request & Scheduler State
@@ -135,16 +139,24 @@ class GenRequest:
 
 
 class IncrementalThinkDecoder:
-    """Off-GPU streaming Tekken decoder separating [THINK]..[/THINK] from answer text."""
+    """O(1) Off-GPU streaming Tekken decoder separating [THINK]..[/THINK] from answer text."""
 
     def __init__(self, tok: MistralTokenizer):
         self.tok = tok
         self.in_think = False
-        self.think_ids: List[int] = []
-        self.think_text = ""
-        self.ans_ids: List[int] = []
-        self.ans_text = ""
+        self._think_pend: List[int] = []
+        self._ans_pend: List[int] = []
+        self._think_parts: List[str] = []
+        self._ans_parts: List[str] = []
         self.seen_think_start = False
+
+    @property
+    def think_text(self) -> str:
+        return "".join(self._think_parts)
+
+    @property
+    def ans_text(self) -> str:
+        return "".join(self._ans_parts)
 
     def feed(self, tid: int) -> Tuple[str, str]:
         if tid == EOS_ID:
@@ -154,39 +166,54 @@ class IncrementalThinkDecoder:
             self.seen_think_start = True
             return "", ""
         if tid == THINK_END_ID:
+            if self._think_pend:
+                s = self.tok.decode(self._think_pend)
+                self._think_pend.clear()
+                self._think_parts.append(s)
+                self.in_think = False
+                return s, ""
             self.in_think = False
             return "", ""
 
         if self.in_think:
-            self.think_ids.append(tid)
-            full = self.tok.decode(self.think_ids)
-            if full.endswith("\ufffd"):
+            self._think_pend.append(tid)
+            s = self.tok.decode(self._think_pend)
+            if s.endswith("\ufffd"):
                 return "", ""
-            delta = full[len(self.think_text):]
-            self.think_text = full
-            return delta, ""
+            self._think_pend.clear()
+            self._think_parts.append(s)
+            return s, ""
         else:
-            self.ans_ids.append(tid)
-            full = self.tok.decode(self.ans_ids)
-            if full.endswith("\ufffd"):
+            self._ans_pend.append(tid)
+            s = self.tok.decode(self._ans_pend)
+            if s.endswith("\ufffd"):
                 return "", ""
-            delta = full[len(self.ans_text):]
-            self.ans_text = full
-            return "", delta
+            self._ans_pend.clear()
+            self._ans_parts.append(s)
+            return "", s
+
+    def feed_batch(self, tids: List[int]) -> Tuple[str, str]:
+        dts: List[str] = []
+        das: List[str] = []
+        for tid in tids:
+            dt, da = self.feed(tid)
+            if dt:
+                dts.append(dt)
+            if da:
+                das.append(da)
+        return "".join(dts), "".join(das)
 
     def flush(self) -> Tuple[str, str]:
         dt = ""
         da = ""
-        if self.think_ids:
-            full = self.tok.decode(self.think_ids)
-            if len(full) > len(self.think_text):
-                dt = full[len(self.think_text):]
-                self.think_text = full
-        if self.ans_ids:
-            full = self.tok.decode(self.ans_ids)
-            if len(full) > len(self.ans_text):
-                da = full[len(self.ans_text):]
-                self.ans_text = full
+        if self._think_pend:
+            dt = self.tok.decode(self._think_pend)
+            self._think_pend.clear()
+            self._think_parts.append(dt)
+        if self._ans_pend:
+            da = self.tok.decode(self._ans_pend)
+            self._ans_pend.clear()
+            self._ans_parts.append(da)
         return dt, da
 
 
@@ -292,8 +319,39 @@ class EngineServer:
             return True
         return False
 
+    def _emit_tokens_batch(self, req: GenRequest, toks: List[int]) -> bool:
+        """Push a whole MTP cycle of tokens in ONE event-loop wakeup!"""
+        if req.cancel_ev.is_set():
+            req.loop.call_soon_threadsafe(req.out_q.put_nowait, ("done", "stop", req.cached_tokens, req.prefill_ms))
+            return True
+        out: List[int] = []
+        done_reason: Optional[str] = None
+        for tok in toks:
+            if tok == EOS_ID:
+                done_reason = "stop"
+                break
+            req.generated += 1
+            out.append(tok)
+            if req.generated >= req.max_tokens:
+                done_reason = "length"
+                break
+        if out and done_reason is not None:
+            def _push_both(q=req.out_q, b=out, r=done_reason, c=req.cached_tokens, p=req.prefill_ms):
+                q.put_nowait(("toks", b))
+                q.put_nowait(("done", r, c, p))
+            req.loop.call_soon_threadsafe(_push_both)
+            return True
+        if out:
+            req.loop.call_soon_threadsafe(req.out_q.put_nowait, ("toks", out))
+            return False
+        if done_reason is not None:
+            req.loop.call_soon_threadsafe(req.out_q.put_nowait, ("done", done_reason, req.cached_tokens, req.prefill_ms))
+            return True
+        return False
+
     def _worker_loop(self):
         lib = self.api.lib
+        lib.nemochonk_set_qos_interactive()
         max_slots = self.args.slots
         free_slots: List[int] = list(range(max_slots))
         active: List[GenRequest] = []
@@ -351,7 +409,8 @@ class EngineServer:
                 if n_ids >= self.args.max_ctx - 8:
                     req.prompt_ids = req.prompt_ids[-(self.args.max_ctx - 16):]
                     n_ids = len(req.prompt_ids)
-                ids_buf = (ctypes.c_int32 * n_ids)(*req.prompt_ids)
+                ids_arr = array.array("i", req.prompt_ids)
+                ids_buf = (ctypes.c_int32 * n_ids).from_buffer(ids_arr)
                 cached_out = ctypes.c_uint32(0)
                 t_pf0 = time.perf_counter()
                 first_tok = int(
@@ -414,11 +473,7 @@ class EngineServer:
                     )
                     cnt = int(out_cnt_c1.value)
                     req.anchor = bonus
-                    done = False
-                    for i in range(cnt):
-                        if self._emit_token(req, int(out_toks_c1[i])):
-                            done = True
-                            break
+                    done = self._emit_tokens_batch(req, [int(out_toks_c1[i]) for i in range(cnt)])
                     if done:
                         free_slots.append(req.slot)
                         active.clear()
@@ -453,11 +508,7 @@ class EngineServer:
                         c = int(out_cnt[i])
                         base_i = i * 8
                         req.anchor = int(out_flat[base_i + c - 1])
-                        done = False
-                        for j in range(c):
-                            if self._emit_token(req, int(out_flat[base_i + j])):
-                                done = True
-                                break
+                        done = self._emit_tokens_batch(req, [int(out_flat[base_i + j]) for j in range(c)])
                         if done:
                             free_slots.append(req.slot)
                         else:
@@ -580,7 +631,14 @@ def build_app(args: argparse.Namespace) -> FastAPI:
             cached_toks = 0
             while True:
                 item = await q.get()
-                if item[0] == "tok":
+                if item[0] == "toks":
+                    comp_toks += len(item[1])
+                    dec.feed_batch(item[1])
+                    if stops and _check_stop(dec.ans_text, stops):
+                        gen_req.cancel_ev.set()
+                        finish_reason = "stop"
+                        break
+                elif item[0] == "tok":
                     comp_toks += 1
                     dec.feed(item[1])
                     if stops and _check_stop(dec.ans_text, stops):
@@ -626,9 +684,13 @@ def build_app(args: argparse.Namespace) -> FastAPI:
             try:
                 while True:
                     item = await q.get()
-                    if item[0] == "tok":
-                        comp_toks += 1
-                        dt, da = dec.feed(item[1])
+                    if item[0] == "toks" or item[0] == "tok":
+                        if item[0] == "toks":
+                            comp_toks += len(item[1])
+                            dt, da = dec.feed_batch(item[1])
+                        else:
+                            comp_toks += 1
+                            dt, da = dec.feed(item[1])
                         if dt or da:
                             delta: Dict[str, Any] = {}
                             if dt:
@@ -748,7 +810,14 @@ def build_app(args: argparse.Namespace) -> FastAPI:
             stop_reason = "end_turn"
             while True:
                 item = await q.get()
-                if item[0] == "tok":
+                if item[0] == "toks":
+                    comp_toks += len(item[1])
+                    dec.feed_batch(item[1])
+                    if stops and _check_stop(dec.ans_text, stops):
+                        gen_req.cancel_ev.set()
+                        stop_reason = "stop_sequence"
+                        break
+                elif item[0] == "tok":
                     comp_toks += 1
                     dec.feed(item[1])
                     if stops and _check_stop(dec.ans_text, stops):
@@ -808,9 +877,13 @@ def build_app(args: argparse.Namespace) -> FastAPI:
                 )
                 while True:
                     item = await q.get()
-                    if item[0] == "tok":
-                        comp_toks += 1
-                        dt, da = dec.feed(item[1])
+                    if item[0] == "toks" or item[0] == "tok":
+                        if item[0] == "toks":
+                            comp_toks += len(item[1])
+                            dt, da = dec.feed_batch(item[1])
+                        else:
+                            comp_toks += 1
+                            dt, da = dec.feed(item[1])
                         if dt:
                             if cur_block_type != "thinking":
                                 if cur_block_type is not None:
@@ -895,7 +968,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--slots", type=int, default=int(os.environ.get("NEMOCHONK_SLOTS", "4")), help="Number of concurrent KV/GDP slots (default: 4)")
     p.add_argument("--max-ctx", type=int, default=int(os.environ.get("MAX_CTX", "24576")), help="Max context length per slot (default: 24576, env: MAX_CTX)")
     p.add_argument("--mtp-depth", type=int, default=int(os.environ.get("NEMOCHONK_MTP_DEPTH", "3")), help="Base MTP speculative depth (default: 3)")
-    p.add_argument("--batch-k", type=int, default=int(os.environ.get("NEMOCHONK_BATCH_K", "1")),
+    p.add_argument("--batch-k", type=int, default=int(os.environ.get("NEMOCHONK_BATCH_K", "-1")),
                    help="0=Batched AR, 1..3=Batched K-step MTP (B=(K+1)*n_slots), -1=Adaptive Bayes-optimal K*")
     p.add_argument("--q4-head", action=argparse.BooleanOptionalAction, default=True, help="Use SLC-resident Q4 draft LM head (default: enabled)")
     p.add_argument("--pld", action=argparse.BooleanOptionalAction, default=True, help="Enable zero-cost Prompt Lookup Decoding (default: enabled)")
@@ -905,4 +978,4 @@ def parse_args() -> argparse.Namespace:
 if __name__ == "__main__":
     args = parse_args()
     app = build_app(args)
-    uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
+    uvicorn.run(app, host=args.host, port=args.port, log_level="warning", access_log=False)

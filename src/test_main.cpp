@@ -127,9 +127,41 @@ int main(int argc, char** argv) {
         }
     }
 
+    // 3b. 256-Token Adaptive 4-Branch Caterpillar Tree Parity vs Pure AR!
+    if (eng.has_mtp()) {
+        const int N_PAR = 256;
+        std::vector<int32_t> ar256;
+        ar256.reserve(N_PAR);
+        int32_t cur_t = eng.prefill(prompt, false);
+        ar256.push_back(cur_t);
+        for (int i = 1; i < N_PAR; ++i) {
+            cur_t = eng.step_ar_slot(0u, cur_t);
+            ar256.push_back(cur_t);
+        }
+        eng.mtp_stats().reset();
+        int32_t mt = eng.prefill(prompt, true);
+        std::vector<int32_t> tree256;
+        tree256.reserve(N_PAR + 8);
+        tree256.push_back(mt);
+        double tt0 = nemochonk::now_s();
+        while ((int)tree256.size() < N_PAR) {
+            mt = eng.step_c1_spec(0u, mt, 3, true, tree256, true);
+        }
+        double tt = nemochonk::now_s() - tt0;
+        int match = 0, fdiff = -1;
+        for (int i = 0; i < N_PAR; ++i) {
+            if (ar256[i] == tree256[i]) match++;
+            else if (fdiff < 0) fdiff = i;
+        }
+        printf("\n=== 256/256 Tree Parity vs Pure AR ===\n");
+        printf("  Tree+PLD (256 tok): %d/256 exact (first_diff=%d) | %.2f tok/s | emit=%.2f | pld_hits=%llu\n",
+               match, fdiff, (double)(tree256.size() - 1) / tt, eng.mtp_stats().mean_emit(),
+               (unsigned long long)eng.mtp_stats().pld_hits);
+    }
+
     // 4. 4K & 16K Cold Prefill Benchmark
     printf("\n=== NAX Cold Prefill Benchmark ===\n");
-    for (uint32_t plen : {4096u, 16384u}) {
+    for (uint32_t plen : {4096u, 8192u, 16384u}) {
         std::vector<int32_t> p(plen);
         for (uint32_t i = 0; i < plen; ++i) p[i] = prompt[i % prompt.size()];
         double tp0 = nemochonk::now_s();

@@ -62,7 +62,7 @@ private:
 };
 
 struct GdpLayerState {
-    static constexpr int    RING_SLOTS = 7; // cur + up to 6 verify snapshots (zero-replay O(1) rollback!)
+    static constexpr int    RING_SLOTS = 8; // cur + up to 6 verify snapshots (zero-replay O(1) rollback!)
     static constexpr size_t CONV_ONE   = 3ull * NemoChonkConfig::GDP_QKV_DIM * 2ull;
     static constexpr size_t STATE_ONE  = (size_t)NemoChonkConfig::GDP_HEADS * NemoChonkConfig::GDP_HV * NemoChonkConfig::GDP_HK * 4ull;
 

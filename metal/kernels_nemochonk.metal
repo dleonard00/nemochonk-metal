@@ -868,7 +868,7 @@ struct GdpConvParams {
     uint32_t cur_slot;   // 0..6
     uint32_t ring_slots; // 7
     uint32_t do_snap;    // 0: write final to cur_slot, 1: snapshot each token t to (cur_slot + 1 + t) % ring_slots!
-    uint32_t tree_br0_len; // 0: linear, >0: at t == tree_br0_len, reload anchor post-state from (cur_slot + 1) % ring_slots!
+    uint32_t tree_parent_packed; // 0: linear, else 4-bit parent slot offset per node t in [0..7]!
 };
 
 // Causal depthwise Conv1d(k=4) + SiLU over fused [q|k|v] = 16896 channels with Zero-Replay Ring Snapshots!
@@ -892,12 +892,15 @@ kernel void gdp_conv1d_silu(
     float s2 = (float)st_cur[2u * p.D + ch];
 
     for (uint t = 0u; t < p.B; ++t) {
-        if (p.tree_br0_len != 0u && t == p.tree_br0_len) {
-            uint s1_slot = (p.cur_slot + 1u) % p.ring_slots;
-            device bfloat* st_a = st_ring + (uint64_t)s1_slot * slot_elems;
-            s0 = (float)st_a[0u * p.D + ch];
-            s1 = (float)st_a[1u * p.D + ch];
-            s2 = (float)st_a[2u * p.D + ch];
+        if (p.tree_parent_packed != 0u && t > 0u) {
+            uint p_off = (p.tree_parent_packed >> (t * 4u)) & 0xFu;
+            if (p_off != t) {
+                uint p_slot = (p.cur_slot + p_off) % p.ring_slots;
+                device bfloat* st_a = st_ring + (uint64_t)p_slot * slot_elems;
+                s0 = (float)st_a[0u * p.D + ch];
+                s1 = (float)st_a[1u * p.D + ch];
+                s2 = (float)st_a[2u * p.D + ch];
+            }
         }
         float x = (float)qkv_in[(uint64_t)t * p.in_stride + ch];
         float c = s0 * w0 + s1 * w1 + s2 * w2 + x * w3;
@@ -983,7 +986,7 @@ struct GdpDeltaParams {
     uint32_t ring_slots; // 7
     uint32_t do_snap;    // 0: write final to cur_slot, 1: snapshot each token t to (cur_slot + 1 + t) % ring_slots!
     float    q_scale;    // 1 / sqrt(128)
-    uint32_t tree_br0_len; // 0: linear, >0: at t == tree_br0_len, reload anchor post-state from (cur_slot + 1) % ring_slots!
+    uint32_t tree_parent_packed; // 0: linear, else 4-bit parent slot offset per node t in [0..7]!
 };
 
 // Exact Register-Resident Householder-3 Gated DeltaProduct Recurrence with Zero-Replay Ring Snapshots!
@@ -1016,9 +1019,12 @@ kernel void gdp_delta_h3_step(
     const uint64_t DB_STRIDE  = 96ull;
 
     for (uint t = 0u; t < p.B; ++t) {
-        if (p.tree_br0_len != 0u && t == p.tree_br0_len) {
-            uint s1_slot = (p.cur_slot + 1u) % p.ring_slots;
-            st = *(device const float4*)(st_ring + (uint64_t)s1_slot * slot_elems + st_off);
+        if (p.tree_parent_packed != 0u && t > 0u) {
+            uint p_off = (p.tree_parent_packed >> (t * 4u)) & 0xFu;
+            if (p_off != t) {
+                uint p_slot = (p.cur_slot + p_off) % p.ring_slots;
+                st = *(device const float4*)(st_ring + (uint64_t)p_slot * slot_elems + st_off);
+            }
         }
         device const bfloat* qkv_t = qkv_conv + (uint64_t)t * QKV_STRIDE;
         device const bfloat* db_t  = db_in    + (uint64_t)t * DB_STRIDE;
@@ -1260,7 +1266,7 @@ kernel void dsa_indexer_k_write(
     }
 }
 
-struct IdxScoreParams { uint32_t B, start_pos, total_len, tree_br0_len, tree_skip_lo, tree_skip_hi; };
+struct IdxScoreParams { uint32_t B, start_pos, total_len, tree_n_nodes, tree_mask_lo, tree_mask_hi; };
 
 // Compute Lightning Indexer scores: score(b, j) = sum_{h=0..3} w[b,h] * ReLU(dot(q[b,h], k[j]))
 // Tiled 16 keys/sg = 64 keys/TG: loads Q[4,128] & W[4] ONCE per 16 keys (16x fewer Q reads & TGs!)
@@ -1281,7 +1287,7 @@ kernel void dsa_indexer_score(
     uint pos = p.start_pos + b;
     uint j_end = min(j0 + 16u, p.total_len);
     device float* dst = scores + (uint64_t)b * p.total_len;
-    bool is_br1 = (p.tree_br0_len != 0u && b >= p.tree_br0_len);
+    uint node_mask = (p.tree_n_nodes != 0u) ? (((b < 4u) ? (p.tree_mask_lo >> (b * 8u)) : (p.tree_mask_hi >> ((b - 4u) * 8u))) & 0xFFu) : 0xFFu;
 
     if (j0 > pos) {
         if (lane == 0u) {
@@ -1300,7 +1306,8 @@ kernel void dsa_indexer_score(
     float w0 = wb[0], w1 = wb[1], w2 = wb[2], w3 = wb[3];
 
     for (uint j = j0; j < j_end; ++j) {
-        if (j > pos || (is_br1 && j >= p.tree_skip_lo && j < p.tree_skip_hi)) {
+        bool tree_masked = (p.tree_n_nodes != 0u && j >= p.start_pos && ((node_mask >> (j - p.start_pos)) & 1u) == 0u);
+        if (j > pos || tree_masked) {
             if (lane == 0u) dst[j] = -INFINITY;
             continue;
         }
@@ -1423,9 +1430,9 @@ struct DsaSdpaParams {
     uint32_t sparse_len; // 0 = dense causal (pos+1 <= 2048), else 2048
     uint32_t qkv_stride; // 4608
     float    scale;      // 1 / sqrt(256) = 0.0625
-    uint32_t tree_br0_len;
-    uint32_t tree_skip_lo;
-    uint32_t tree_skip_hi;
+    uint32_t tree_n_nodes;
+    uint32_t tree_mask_lo;
+    uint32_t tree_mask_hi;
 };
 
 // Exact Online-Softmax NoPE MQA SDPA (16 Q heads, 1 KV head, D=256) for Decode & Verify (with optional 2-branch tree mask)!
@@ -1445,10 +1452,9 @@ kernel void dsa_sdpa_mqa(
     uint h = tgid.x, b = tgid.y;
     if (h >= 16u || b >= p.B) return;
     uint pos = p.start_pos + b;
-    bool is_br1 = (p.tree_br0_len != 0u && b >= p.tree_br0_len);
-    uint n_skip = is_br1 ? (p.tree_skip_hi - p.tree_skip_lo) : 0u;
+    uint node_mask = (p.tree_n_nodes != 0u) ? (((b < 4u) ? (p.tree_mask_lo >> (b * 8u)) : (p.tree_mask_hi >> ((b - 4u) * 8u))) & 0xFFu) : 0xFFu;
     bool use_sp = (p.sparse_len > 0u) && (pos + 1u > p.sparse_len);
-    uint n_kv = use_sp ? p.sparse_len : (pos + 1u - n_skip);
+    uint n_kv = use_sp ? p.sparse_len : (pos + 1u);
 
     // Each lane holds 8 dims of Q and O (32 * 8 = 256)!
     uint d0 = lane * 8u;
@@ -1462,14 +1468,27 @@ kernel void dsa_sdpa_mqa(
     float4 acc0 = float4(0.0f), acc1 = float4(0.0f);
     device const int32_t* sb = sel + (uint64_t)b * p.sparse_len;
 
-    for (uint i = sg; i < n_kv; i += 4u) {
+    // Preserve exact logical-index sg assignment on masked trees for 100% bit-exact parity!
+    uint logical_n = n_kv;
+    uint map_tree[8];
+    uint n_tree_valid = 0u;
+    if (!use_sp && p.tree_n_nodes != 0u) {
+        for (uint j = 0u; j <= b && j < p.tree_n_nodes; ++j) {
+            if ((node_mask >> j) & 1u) map_tree[n_tree_valid++] = p.start_pos + j;
+        }
+        logical_n = p.start_pos + n_tree_valid;
+    }
+
+    for (uint i = sg; i < logical_n; i += 4u) {
         int32_t kj;
         if (use_sp) {
             kj = sb[i];
             if (kj < 0 || (uint)kj > pos) continue;
-            if (is_br1 && (uint)kj >= p.tree_skip_lo && (uint)kj < p.tree_skip_hi) continue;
+            if (p.tree_n_nodes != 0u && (uint)kj >= p.start_pos && ((node_mask >> ((uint)kj - p.start_pos)) & 1u) == 0u) continue;
+        } else if (p.tree_n_nodes != 0u && i >= p.start_pos) {
+            kj = (int32_t)map_tree[i - p.start_pos];
         } else {
-            kj = (int32_t)((is_br1 && i >= p.tree_skip_lo) ? (i + n_skip) : i);
+            kj = (int32_t)i;
         }
         ulong2 kraw = *(device const ulong2*)(k_cache + (uint64_t)kj * 256ull + d0);
         float4 k0 = float4(as_type<bfloat4>(kraw.x));

@@ -71,4 +71,8 @@ void nemochonk_get_stats(void* handle, uint64_t* cycles, double* accept_pct, dou
     if (pld_hits)   *pld_hits   = st.pld_hits;
 }
 
+void nemochonk_set_qos_interactive() {
+    mm_set_qos_interactive();
+}
+
 } // extern "C"

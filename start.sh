@@ -6,7 +6,18 @@ DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$DIR"
 
 # Model path and server configuration (override via env vars or CLI flags)
-export MODEL_DIR="${NEMOCHONK_MODEL_DIR:-${MODEL_DIR:-$HOME/models/mistralai/NemoChonk-Nano-95B-A7B-Preview}}"
+if [[ -n "${NEMOCHONK_MODEL_DIR:-}" ]]; then
+    MODEL_DIR="$NEMOCHONK_MODEL_DIR"
+elif [[ -n "${MODEL_DIR:-}" ]]; then
+    MODEL_DIR="$MODEL_DIR"
+elif [[ -d "/Users/Shared/ai/models/mistralai/NemoChonk-Nano-95B-A7B-Preview" ]]; then
+    MODEL_DIR="/Users/Shared/ai/models/mistralai/NemoChonk-Nano-95B-A7B-Preview"
+elif [[ -d "$HOME/apps/ai/models/mistralai/NemoChonk-Nano-95B-A7B-Preview" ]]; then
+    MODEL_DIR="$HOME/apps/ai/models/mistralai/NemoChonk-Nano-95B-A7B-Preview"
+else
+    MODEL_DIR="$HOME/models/mistralai/NemoChonk-Nano-95B-A7B-Preview"
+fi
+export MODEL_DIR
 export NEMOCHONK_MODEL_DIR="$MODEL_DIR"
 HOST="${HOST:-0.0.0.0}"
 PORT="${PORT:-8112}"
@@ -26,7 +37,7 @@ Environment variables:
   HOST                             Bind host (default: 0.0.0.0)
   PORT                             Bind port (default: 8112)
   MAX_CTX                          Max context per slot (default: 24576)
-  NEMOCHONK_BATCH_K                Batched concurrent MTP depth: 0..3 or -1 adaptive (default: 1)
+  NEMOCHONK_BATCH_K                Batched concurrent MTP depth: 0..3 or -1 Move 37 Ragged R* (default: -1)
   NEMOCHONK_C1_ADAPT               Adaptive MTP depth d=2..5 (default: 1)
   NEMOCHONK_C1_TREE                2-branch speculative tree verify B=5 (default: 1)
   NEMOCHONK_C1_LEAF                Extra leaf branch exploration (default: 0)
@@ -37,8 +48,8 @@ ensure_env() {
     if [[ ! -d "$DIR/.venv" ]]; then
         uv sync
     fi
-    if [[ ! -f "$DIR/build/libnemochonk_metal.dylib" || ! -f "$DIR/build/nemochonk.metallib" ]]; then
-        make metallib && make all
+    if [[ ! -f "$DIR/build/libnemochonk_metal.dylib" ]]; then
+        make -j4 all
     fi
 }
 
@@ -48,7 +59,7 @@ cmd_start() {
         exit 0
     fi
     ensure_env
-    nohup uv run python "$DIR/server.py" \
+    nohup "$DIR/.venv/bin/python" "$DIR/server.py" \
         --model-dir "$MODEL_DIR" --host "$HOST" --port "$PORT" --max-ctx "$MAX_CTX" "$@" \
         > "$LOGFILE" 2>&1 &
     echo $! > "$PIDFILE"
@@ -69,6 +80,9 @@ cmd_stop() {
         rm -f "$PIDFILE"
     fi
     pkill -f "$DIR/server.py" 2>/dev/null || true
+    local pids
+    pids=$(lsof -tiTCP:"$PORT" -sTCP:LISTEN 2>/dev/null || true)
+    if [[ -n "$pids" ]]; then kill $pids 2>/dev/null || true; fi
 }
 
 case "${1:-run}" in
@@ -93,12 +107,12 @@ case "${1:-run}" in
     run)
         shift || true
         ensure_env
-        exec uv run python "$DIR/server.py" \
+        exec "$DIR/.venv/bin/python" "$DIR/server.py" \
             --model-dir "$MODEL_DIR" --host "$HOST" --port "$PORT" --max-ctx "$MAX_CTX" "$@"
         ;;
     *)
         ensure_env
-        exec uv run python "$DIR/server.py" \
+        exec "$DIR/.venv/bin/python" "$DIR/server.py" \
             --model-dir "$MODEL_DIR" --host "$HOST" --port "$PORT" --max-ctx "$MAX_CTX" "$@"
         ;;
 esac
