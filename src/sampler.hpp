@@ -308,9 +308,11 @@ public:
     }
     void ingest(const int32_t* ids, size_t n) {
         reset();
+        prompt_len_ = n;
         hist_.reserve(n + 256);
         for (size_t i = 0; i < n; ++i) push(ids[i]);
     }
+    size_t prompt_len() const { return prompt_len_; }
     void push(int32_t tok) {
         size_t pos = hist_.size();
         hist_.push_back(tok);
@@ -436,6 +438,7 @@ private:
     }
 
     std::vector<int32_t>  hist_;
+    size_t                prompt_len_ = 0;
     std::vector<uint64_t> keys3_, keys4_, keys6_, keys8_;
     std::vector<uint32_t> vals3_, vals4_, vals6_, vals8_;
     std::vector<uint32_t> gens3_, gens4_, gens6_, gens8_;

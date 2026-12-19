@@ -37,7 +37,8 @@ int main(int argc, char** argv) {
     printf("Loaded prompt: %zu tokens (first=%d, last=%d)\n", prompt.size(), prompt.front(), prompt.back());
 
     nemochonk::NemoChonkEngine eng;
-    if (!eng.init(model_dir, metallib, 24576u, true, 1u)) {
+    uint32_t init_slots = (argc > 5 && std::strcmp(argv[5], "--ab-r7") == 0) ? 32u : 1u;
+    if (!eng.init(model_dir, metallib, 24576u, true, init_slots)) {
         fprintf(stderr, "Engine init failed!\n");
         return 1;
     }
@@ -90,6 +91,139 @@ int main(int argc, char** argv) {
     if (first_diff_ctrl0 >= 0) {
         printf("  Got: "); for (int i = 0; i < 16; ++i) printf("%d ", ar_out[i]); printf("\n");
         printf("  Ref: "); for (int i = 0; i < 16; ++i) printf("%d ", CTRL0_REF[i]); printf("\n");
+    }
+
+    if (argc > 5 && std::strcmp(argv[5], "--ab-r7") == 0) {
+        printf("\n=== R7 Wave 1A: Move 37 Chunkwise WY-Parallel NAX GDP (C=16, M=48) A/B ===\n");
+        for (uint32_t plen : {256u, 4096u, 8192u, 16384u}) {
+            std::vector<int32_t> p(plen);
+            for (uint32_t i = 0; i < plen; ++i) p[i] = prompt[i % prompt.size()];
+            eng.set_gdp_wy48(false);
+            double t_r6_0 = nemochonk::now_s();
+            int32_t ref_tok = eng.prefill(p, true);
+            double t_r6 = nemochonk::now_s() - t_r6_0;
+            std::vector<float> ref_lg(eng.last_logits(0), eng.last_logits(0) + 1024);
+
+            eng.set_gdp_wy48(true);
+            double t_r7_0 = nemochonk::now_s();
+            int32_t wy_tok = eng.prefill(p, true);
+            double t_r7 = nemochonk::now_s() - t_r7_0;
+            const float* wy_lg = eng.last_logits(0);
+            float max_diff = 0.0f;
+            for (size_t i = 0; i < ref_lg.size(); ++i) max_diff = std::max(max_diff, std::fabs(ref_lg[i] - wy_lg[i]));
+            printf("  [PF %5u] R6_gram: %7.1f tok/s (%.3fs, tok=%6d) | R7_wy48: %7.1f tok/s (%.3fs, tok=%6d) | %+.1f%% | max_diff=%.4f %s\n",
+                   plen, (double)plen / t_r6, t_r6, ref_tok,
+                   (double)plen / t_r7, t_r7, wy_tok,
+                   100.0 * (t_r6 - t_r7) / t_r6, max_diff, (wy_tok == ref_tok ? "PASS" : "DIFF"));
+        }
+
+        printf("\n=== R7 Wave 1B: Count-Split Double-Buffered BM=16 MXFP4 NAX MoE A/B ===\n");
+        eng.set_gdp_wy48(false); // isolate MoE verify cleanly!
+        eng.set_moe_split_min_b(2u);
+        {
+            for (uint32_t plen : {33u, 64u, 128u}) {
+                std::vector<int32_t> p(plen);
+                for (uint32_t i = 0; i < plen; ++i) p[i] = prompt[(i * 5u) % prompt.size()];
+                eng.set_moe_split_thresh(999);
+                int32_t ref_t = eng.prefill(p, false);
+                printf("  [Parity pf%3u] ref=%6d", plen, ref_t);
+                for (int th : {2, 1, 0}) {
+                    eng.set_moe_split_thresh(th);
+                    int32_t t = eng.prefill(p, false);
+                    printf(" | th=%d:%6d(%s)", th, t, (t == ref_t ? "PASS" : "DIFF"));
+                }
+                printf("\n");
+            }
+        }
+        printf("\n--- T_verify(B) Diverse Sweep (ms/forward, median of 5 runs) ---\n");
+        printf("  %4s | %9s | %9s | %9s | %9s\n", "B", "th=999", "th=2", "th=1", "th=0");
+        for (uint32_t Bv : {12u, 16u, 20u, 24u, 32u, 48u, 64u, 96u, 128u}) {
+            std::vector<int32_t> pv(Bv);
+            for (uint32_t i = 0; i < Bv; ++i) pv[i] = prompt[(i * 7u) % prompt.size()];
+            double med[4]{};
+            int ths[4] = {999, 2, 1, 0};
+            for (int ti = 0; ti < 4; ++ti) {
+                eng.set_moe_split_thresh(ths[ti]);
+                eng.prefill(pv, false);
+                std::vector<double> ts;
+                for (int r = 0; r < 5; ++r) {
+                    double ts0 = nemochonk::now_s();
+                    eng.prefill(pv, false);
+                    ts.push_back((nemochonk::now_s() - ts0) * 1000.0);
+                }
+                std::sort(ts.begin(), ts.end());
+                med[ti] = ts[2];
+            }
+            printf("  %4u | %7.2fms | %7.2fms | %7.2fms | %7.2fms  (best vs R6: %+.1f%%)\n",
+                   Bv, med[0], med[1], med[2], med[3],
+                   100.0 * (std::min({med[1], med[2], med[3]}) - med[0]) / med[0]);
+        }
+
+        printf("\n--- c8 / c16 / c32 Batched MTP A/B (64 tok/slot, th=999 vs th=2) ---\n");
+        eng.set_moe_split_min_b(24u);
+        for (uint32_t ns : {8u, 16u, 32u}) {
+            for (int th : {999, 2}) {
+                eng.set_moe_split_thresh(th);
+                eng.mtp_stats().reset();
+                uint32_t slots[32];
+                const std::vector<int32_t>* ptrs[32];
+                nemochonk::SampleParams sps[32];
+                nemochonk::PrefillResult pres[32];
+                for (uint32_t i = 0; i < ns; ++i) {
+                    slots[i] = i;
+                    ptrs[i] = &prompt;
+                    sps[i].temperature = 0.0f;
+                    sps[i].seed = 42ull + i;
+                }
+                double tpf0 = nemochonk::now_s();
+                eng.prefill_batch_cold(slots, ptrs, sps, ns, true, pres);
+                double pf_ms = (nemochonk::now_s() - tpf0) * 1000.0;
+                std::vector<int32_t> outs[32];
+                int32_t anc[32];
+                for (uint32_t i = 0; i < ns; ++i) {
+                    anc[i] = pres[i].first_token;
+                    outs[i].push_back(anc[i]);
+                }
+                int32_t tflat[32 * 8], cnts[32];
+                double t0 = nemochonk::now_s();
+                while (true) {
+                    uint32_t act_s[32], imap[32], n_act = 0;
+                    int32_t act_a[32];
+                    for (uint32_t i = 0; i < ns; ++i) {
+                        if ((int)outs[i].size() < 64) {
+                            act_s[n_act] = slots[i];
+                            act_a[n_act] = anc[i];
+                            imap[n_act] = i;
+                            n_act++;
+                        }
+                    }
+                    if (n_act == 0) break;
+                    eng.step_batch_mtp_k(act_s, act_a, n_act, -1, true, tflat, cnts);
+                    for (uint32_t j = 0; j < n_act; ++j) {
+                        uint32_t i = imap[j];
+                        int c = cnts[j];
+                        for (int k = 0; k < c; ++k) outs[i].push_back(tflat[8u * j + (uint32_t)k]);
+                        anc[i] = tflat[8u * j + (uint32_t)(c - 1)];
+                    }
+                }
+                double dt = nemochonk::now_s() - t0;
+                int tot_tok = 0, exact_s = 0;
+                for (uint32_t i = 0; i < ns; ++i) {
+                    tot_tok += (int)outs[i].size() - 1;
+                    bool ok = true;
+                    size_t cmp = std::min(outs[i].size(), ar_out.size());
+                    for (size_t k = 0; k < cmp; ++k) if (outs[i][k] != ar_out[k]) { ok = false; break; }
+                    if (ok) exact_s++;
+                }
+                const auto& st = eng.mtp_stats();
+                printf("  [c%-2u th=%-3d T=0.0] %7.2f tok/s | pf=%5.1fms | acc=%5.1f%% | emit=%5.2f/cyc | d=%4.2fms v=%5.2fms | par=%d/%u\n",
+                       ns, th, (double)tot_tok / dt, pf_ms, st.accept_pct(), st.mean_emit(),
+                       st.cycles ? st.draft_ms / st.cycles : 0.0,
+                       st.cycles ? st.verify_ms / st.cycles : 0.0,
+                       exact_s, ns);
+            }
+        }
+        return 0;
     }
 
     // 2. Stage-by-Stage Profiler

@@ -257,7 +257,7 @@ public:
 // ============================================================================
 struct StreamEvent {
     enum Type { TOKENS, DONE } type = TOKENS;
-    int32_t toks[12] = {};
+    int32_t toks[16] = {};
     int n_toks = 0;
     uint32_t prompt_tokens = 0;
     uint32_t cached_tokens = 0;
@@ -409,7 +409,7 @@ private:
     void run() {
         mm_set_qos_interactive();
         std::vector<int32_t> emitted;
-        emitted.reserve(10);
+        emitted.reserve(16);
 
         uint32_t slots_arr[NemoChonkEngine::MAX_SLOTS];
         int32_t  anchors_arr[NemoChonkEngine::MAX_SLOTS];
@@ -434,7 +434,7 @@ private:
                 // Only waits when OTHER concurrent requests are actively tokenizing (inflight_tok > 0)!
                 if (active.empty() && !batch_new.empty() && batch_new.size() < free_slots.size() &&
                     inflight_tok.load(std::memory_order_acquire) > 0) {
-                    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(15);
+                    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(35);
                     while (batch_new.size() < free_slots.size() &&
                            inflight_tok.load(std::memory_order_acquire) > 0 &&
                            std::chrono::steady_clock::now() < deadline) {
@@ -511,7 +511,7 @@ private:
             for (auto& req : single_reqs) {
                 uint32_t sid = free_slots.front();
                 free_slots.erase(free_slots.begin());
-                PrefillResult pf = eng->prefill_slot(sid, req->prompt_ids, req->sp, mtp_depth > 0, true, true);
+                PrefillResult pf = eng->prefill_slot(sid, req->prompt_ids, req->sp, mtp_depth > 0, true, true, true);
                 ActiveSlot as{};
                 as.slot_id = sid;
                 as.req = req;
@@ -519,7 +519,9 @@ private:
                 as.cached_tokens = pf.cached_tokens;
                 as.gen_tokens = 0u;
                 as.anchor = pf.first_token;
-                if (emit_tokens(as, &pf.first_token, 1)) {
+                bool done_now = emit_tokens(as, &pf.first_token, 1);
+                eng->commit_pending_prefix_snapshot(sid);
+                if (done_now) {
                     free_slots.push_back(sid);
                 } else {
                     active.push_back(std::move(as));

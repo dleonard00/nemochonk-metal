@@ -41,7 +41,10 @@ build/r5.air: metal/kernels_r5.metal metal/common.metal | build
 build/r6.air: metal/kernels_r6.metal metal/common.metal | build
 	$(METAL) -std=metal4.1 -O3 -ffast-math -Imetal -c metal/kernels_r6.metal -o $@
 
-build/nemochonk.metallib: build/nemochonk.air build/prefill.air build/r3.air build/r4.air build/r5.air build/r6.air
+build/r7.air: metal/kernels_r7.metal metal/common.metal | build
+	$(METAL) -std=metal4.1 -O3 -ffast-math -Imetal -c metal/kernels_r7.metal -o $@
+
+build/nemochonk.metallib: build/nemochonk.air build/prefill.air build/r3.air build/r4.air build/r5.air build/r6.air build/r7.air
 	$(METALLIB) $^ -o $@
 
 build/metal_bridge.o: native/metal_bridge.mm native/metal_bridge.h | build

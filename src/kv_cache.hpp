@@ -99,6 +99,7 @@ struct KVCacheSlot {
     float    accept_ema = 0.78f;
     bool     has_mtp = false;
     bool     allocated = false;
+    bool     state_dirty = false;
     uint32_t ngram_cooldown = 0;
 
     SampleParams        sp{};
@@ -138,10 +139,15 @@ struct KVCacheSlot {
         accept_ema = 0.78f;
         ngram_cooldown = 0;
         pld.reset();
-        for (uint32_t i = 0; i < NemoChonkConfig::NUM_GDP_LAYERS; ++i) {
-            gdp[i].cur = 0;
-            std::memset(gdp[i].conv_ptr(0),  0, GdpLayerState::CONV_ONE);
-            std::memset(gdp[i].state_ptr(0), 0, GdpLayerState::STATE_ONE);
+        if (state_dirty) {
+            for (uint32_t i = 0; i < NemoChonkConfig::NUM_GDP_LAYERS; ++i) {
+                gdp[i].cur = 0;
+                std::memset(gdp[i].conv_ptr(0),  0, GdpLayerState::CONV_ONE);
+                std::memset(gdp[i].state_ptr(0), 0, GdpLayerState::STATE_ONE);
+            }
+            state_dirty = false;
+        } else {
+            for (uint32_t i = 0; i < NemoChonkConfig::NUM_GDP_LAYERS; ++i) gdp[i].cur = 0;
         }
     }
 };
