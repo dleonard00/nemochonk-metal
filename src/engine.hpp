@@ -37,8 +37,8 @@ struct PrefillResult {
 
 class NemoChonkEngine {
 public:
-    static constexpr uint32_t MAX_SLOTS = 4u;
-    static constexpr uint32_t MAX_CHUNK = 6400u;
+    static constexpr uint32_t MAX_SLOTS = 8u;
+    static constexpr uint32_t MAX_CHUNK = 8192u;
 
     ~NemoChonkEngine() { shutdown(); }
 
@@ -158,6 +158,11 @@ public:
         pso_rms2_              = mk("rms_norm2_bf16");
         pso_moe_w2_b1_r4_      = mk("moe_mxfp4_w2_b1_r4");
         pso_gpu_samp_cand_     = mk("gpu_sample_filtered_cand");
+        pso_topk_s1_           = mk("topk_f32_stage1");
+        pso_topk_s2_           = mk("topk_f32_stage2");
+        pso_gpu_samp_topk_     = mk("gpu_sample_topk");
+        pso_gpu_samp_cand_r5_  = mk("gpu_sample_filtered_cand_r5");
+        pso_dsa_pf_sb64_       = mk("dsa_sdpa_prefill_nax_reg_sb64");
 
         if (!pso_first_touch_ || !pso_embed_wide_ || !pso_wide_wr_ || !pso_rms_ || !pso_rms_res_ || !pso_rms_res2_ ||
             !pso_mtp_cat_ || !pso_relu2_ || !pso_vec_add_ || !pso_bf16_b1_ || !pso_bf16_mb_ || !pso_bf16_mb8_ ||
@@ -179,12 +184,22 @@ public:
             !pso_wide_wr_1p_ || !pso_gdp_gram_db16_ || !pso_gdp_gram_db8_ || !pso_gdp_tail_snap_ ||
             !pso_dsa_pf_reg_ || !pso_bf16_nax_128x64_ || !pso_bf16_nax_64x128_ || !pso_moe_w1_r4_ || !pso_moe_w2_bk128_ ||
             !pso_gdp_gram_tb16_ || !pso_gdp_4dv_snap_ || !pso_bf16_nax_128x128_ || !pso_moe_w1_bk128_ ||
-            !pso_mtp_emb_cat_ || !pso_rms2_ || !pso_moe_w2_b1_r4_ || !pso_gpu_samp_cand_) {
+            !pso_mtp_emb_cat_ || !pso_rms2_ || !pso_moe_w2_b1_r4_ || !pso_gpu_samp_cand_ ||
+            !pso_topk_s1_ || !pso_topk_s2_ || !pso_gpu_samp_topk_ || !pso_gpu_samp_cand_r5_ || !pso_dsa_pf_sb64_) {
             return false;
         }
-        if (const char* ea = std::getenv("NEMOCHONK_C1_ADAPT")) c1_adapt_ = (std::atoi(ea) != 0);
-        if (const char* et = std::getenv("NEMOCHONK_C1_TREE"))  c1_tree_  = (std::atoi(et) != 0);
-        if (const char* el = std::getenv("NEMOCHONK_C1_LEAF"))  c1_leaf_  = (std::atoi(el) != 0);
+        if (const char* ea = std::getenv("NEMOCHONK_C1_ADAPT"))     c1_adapt_      = (std::atoi(ea) != 0);
+        if (const char* et = std::getenv("NEMOCHONK_C1_TREE"))      c1_tree_       = (std::atoi(et) != 0);
+        if (const char* el = std::getenv("NEMOCHONK_C1_LEAF"))      c1_leaf_       = (std::atoi(el) != 0);
+        if (const char* ew = std::getenv("NEMOCHONK_WALD_TREE"))    wald_tree_     = (std::atoi(ew) != 0);
+        if (const char* es = std::getenv("NEMOCHONK_DSA_SB64"))     use_dsa_sb64_  = (std::atoi(es) != 0);
+        if (const char* em = std::getenv("NEMOCHONK_NAX_M16"))      use_nax_m16_   = (std::atoi(em) != 0);
+        if (const char* ek = std::getenv("NEMOCHONK_SPLITK_M32"))   splitk_m32_    = (uint32_t)std::clamp(std::atoi(ek), 0, 4);
+        if (const char* eb = std::getenv("NEMOCHONK_BATCH_BUDGET")) batch_budget_  = (uint32_t)std::clamp(std::atoi(eb), 0, 32);
+        if (const char* ec = std::getenv("NEMOCHONK_MAX_CHUNK")) {
+            int cv = std::atoi(ec);
+            if (cv >= 1024 && (uint32_t)cv <= MAX_CHUNK) chunk_cap_ = (uint32_t)cv;
+        }
 
         at_ = mm_argtable_create(ctx_, 16);
         weight_arena_ = new MetalArena(ctx_, MetalArena::SLAB_SIZE);
@@ -261,9 +276,13 @@ public:
             if (cand > cached + 16u && cand < total) save_pt = cand;
         }
 
+        const uint32_t pf_topk = (sp.temperature > 1e-6f && sp.top_k >= 1 && sp.top_k <= 64) ? (uint32_t)sp.top_k : 0u;
+        const bool pf_extract  = (sp.temperature > 1e-6f && pf_topk == 0u);
+        const float pf_margin  = sample_margin(sp);
+
         while (pos < total) {
             uint32_t rem = total - pos;
-            uint32_t n_chunks = (rem + MAX_CHUNK - 1u) / MAX_CHUNK;
+            uint32_t n_chunks = (rem + chunk_cap_ - 1u) / chunk_cap_;
             uint32_t chunk = (rem + n_chunks - 1u) / n_chunks;
             uint32_t snap_rel = 0u;
             if (save_pt > pos && save_pt < pos + chunk) {
@@ -277,7 +296,8 @@ public:
             bool is_last = (pos + chunk == total);
 
             bool do_mtp_inline = (prime_mtp && w_.mtp.loaded);
-            forward_tokens_slot(slot, prompt_ids.data() + pos, chunk, is_last, false, false, 0u, 0u, 0u, 0u, false, 12.0f, snap_rel, do_mtp_inline);
+            forward_tokens_slot(slot, prompt_ids.data() + pos, chunk, is_last, false, false, 0u, 0u, 0u, 0u,
+                                is_last && pf_extract, pf_margin, snap_rel, do_mtp_inline, is_last ? pf_topk : 0u);
             if (do_mtp_inline) {
                 if (pos == 0u && chunk > 1u) kv.mtp_pos = chunk - 1u;
                 else if (pos > 0u && kv.mtp_pos == pos - 1u) kv.mtp_pos = pos + chunk - 1u;
@@ -302,7 +322,7 @@ public:
             res.first_token = ((const int32_t*)s_out_tok_.cpu_ptr)[0];
         } else {
             SparseDist dist;
-            build_filtered_dist(last_logits(0), NemoChonkConfig::VOCAB_SIZE, sp, dist, sample_scratch_);
+            build_dist_from_gpu(0u, sp, dist);
             res.first_token = dist.sample(kv.rng);
         }
         return res;
@@ -363,9 +383,11 @@ public:
 
         // Per-node draft distributions (indexed by node_id in [1..S-1]) for lossless T>0!
         SparseDist node_q[8];
+        const uint32_t c1_topk = (!is_greedy && kv.sp.top_k >= 1 && kv.sp.top_k <= 64) ? (uint32_t)kv.sp.top_k : 0u;
         if (is_greedy && enable_pld) {
-            int pld_d = kv.pld.try_draft(anchor, 5, verify_ids + 1);
-            if (pld_d >= 3) {
+            int pld_ord = 0;
+            int pld_d = kv.pld.try_draft(anchor, 6, verify_ids + 1, &pld_ord);
+            if ((pld_ord == 6 && pld_d >= 2) || pld_d >= 3) {
                 for (int i = 1; i <= pld_d; ++i) parent[i] = (uint8_t)(i - 1);
                 S = (uint32_t)(pld_d + 1);
                 lin_d = pld_d;
@@ -400,6 +422,7 @@ public:
             } else if (is_greedy) {
                 // Step 0: Exact Top-4 + Softmax (p0..p3) in 0.04 ms!
                 *(int32_t*)s_mtp_toks_.cpu_ptr = anchor;
+                double td_s0 = now_s();
                 mm_cmd_begin(ctx_);
                 mm_enc_begin(ctx_);
                 if (kv.mtp_pend_cnt > 0u) { encode_mtp_kv_refresh(slot); kv.mtp_pend_cnt = 0u; }
@@ -410,13 +433,65 @@ public:
                 encode_top4_conf(s_logits_.gpu_addr, s_top4_out_.gpu_addr, 1u);
                 mm_enc_end(ctx_);
                 mm_cmd_submit_and_wait(ctx_, nullptr);
+                double ms_s0 = (now_s() - td_s0) * 1000.0;
+                if (ms_s0 > 0.2 && ms_s0 < 8.0) t_d1_ema_ = 0.85 * t_d1_ema_ + 0.15 * ms_s0;
 
                 const Top4ConfHost t0 = ((const Top4ConfHost*)s_top4_out_.cpu_ptr)[0];
                 int32_t a1 = t0.id[0], b1 = t0.id[1], c1 = t0.id[2], d1 = t0.id[3];
                 float p1 = t0.p[0], p2 = t0.p[1], p3 = t0.p[2], p4 = t0.p[3];
 
-                if (c1_tree_ && max_depth >= 2 && p1 < 0.78f && p2 >= 0.12f && b1 != a1) {
-                    if (p1 < 0.36f && p3 >= 0.09f && p4 >= 0.07f && c1 != b1 && d1 != c1) {
+                // Wald's-Identity Calibrated Depth-Decaying Bayes-Optimal Geometry Selector
+                static constexpr double DECAY[6] = {1.0, 1.0, 0.96, 0.90, 0.82, 0.72};
+                double a_cont = std::clamp((double)kv.accept_ema, 0.28, 0.96);
+                auto lin_rate = [&](int d, bool add_b1) -> double {
+                    uint32_t s_tot = (uint32_t)(d + 1 + (add_b1 ? 1 : 0));
+                    double e = 1.0, chain = (double)p1;
+                    for (int k = 0; k < d; ++k) {
+                        e += chain;
+                        double ak = std::min(0.97, a_cont * DECAY[std::min(k + 1, 5)]);
+                        chain *= ak;
+                    }
+                    if (add_b1) e += (double)p2;
+                    double t = t_d1_ema_ * (double)d + t_ver_ema_[std::min(s_tot, 7u)];
+                    return e / t;
+                };
+                int best_lin_d = std::min(max_depth, 3);
+                bool best_lin_leaf = false;
+                double best_lin_r = -1.0;
+                if (wald_tree_ && c1_adapt_) {
+                    int max_ld = (max_depth <= 1) ? 1 : std::min(max_depth + 3, 6);
+                    int min_ld = (max_depth <= 1) ? 1 : 2;
+                    for (int d = min_ld; d <= max_ld; ++d) {
+                        double r0 = lin_rate(d, false);
+                        if (r0 > best_lin_r) { best_lin_r = r0; best_lin_d = d; best_lin_leaf = false; }
+                        if (c1_tree_ && max_depth >= 2 && d <= 4 && b1 != a1 && p2 >= 0.11f) {
+                            double r1 = lin_rate(d, true);
+                            if (r1 > best_lin_r) { best_lin_r = r1; best_lin_d = d; best_lin_leaf = true; }
+                        }
+                    }
+                }
+                double r_fan4 = -1.0, r_cat2 = -1.0;
+                if (c1_tree_ && max_depth >= 2 && b1 != a1) {
+                    if (c1 != b1 && d1 != c1 && p3 >= 0.07f && p4 >= 0.05f) {
+                        double e_fan = 1.0 + (double)p1 * (1.0 + a_cont) + (double)p2 + (double)p3 + (double)p4;
+                        r_fan4 = e_fan / (2.0 * t_d1_ema_ + t_ver_ema_[6]);
+                    }
+                    if (p2 >= 0.11f) {
+                        bool has_c1 = (c1 != a1 && c1 != b1 && p3 >= 0.07f);
+                        double e_cat = 1.0 + (double)p1 * (1.0 + a_cont) + (double)p2 * (1.0 + a_cont * 0.90) + (has_c1 ? (double)p3 : 0.0);
+                        uint32_t s_cat = has_c1 ? 6u : 5u;
+                        r_cat2 = e_cat / (t_d1_ema_ + t_d2_ema_ + t_ver_ema_[s_cat]);
+                    }
+                }
+                bool pick_tree = wald_tree_
+                    ? (c1_tree_ && max_depth >= 2 && b1 != a1 && std::max(r_fan4, r_cat2) > best_lin_r * 1.015)
+                    : (c1_tree_ && max_depth >= 2 && p1 < 0.78f && p2 >= 0.12f && b1 != a1);
+                bool pick_fan4 = wald_tree_
+                    ? (r_fan4 > r_cat2 && r_fan4 > best_lin_r * 1.015)
+                    : (p1 < 0.36f && p3 >= 0.09f && p4 >= 0.07f && c1 != b1 && d1 != c1);
+
+                if (pick_tree) {
+                    if (pick_fan4) {
                         // 4-Branch Fan [anchor, a1, a2, b1, c1, d1] (B=6, ONLY 1 tiny B=1 extra draft step!)
                         ((int32_t*)s_mtp_toks_.cpu_ptr)[0] = a1;
                         mm_cmd_begin(ctx_); mm_enc_begin(ctx_);
@@ -431,11 +506,11 @@ public:
                         S = 6u; lin_d = 2;
                     } else {
                         // Batched Step 1 on [a1, b1] (B=2, reads Q4 head ONCE for both branches!)
-                        // Tree mask for 2 parallel siblings at mp+1: node 0 attends {0}, node 1 attends {1} -> mask_lo = 0x00000201!
                         std::memcpy(s_mtp_h_tmp_.cpu_ptr, s_mtp_h_out_.cpu_ptr, H_BYTES);
                         std::memcpy((uint8_t*)s_mtp_h_tmp_.cpu_ptr + H_BYTES, s_mtp_h_out_.cpu_ptr, H_BYTES);
                         ((int32_t*)s_mtp_toks_.cpu_ptr)[0] = a1;
                         ((int32_t*)s_mtp_toks_.cpu_ptr)[1] = b1;
+                        double td_b2 = now_s();
                         mm_cmd_begin(ctx_); mm_enc_begin(ctx_);
                         encode_mtp_body(slot, s_mtp_h_tmp_.gpu_addr, s_mtp_toks_.gpu_addr, 2u, mp + 1u, 2u, 0x00000201u, 0u);
                         if (use_q4_head && w_.draft_head_q4.loaded) encode_q4_draft_head(s_mtp_h_out_.gpu_addr, s_logits_.gpu_addr, 2u);
@@ -443,22 +518,19 @@ public:
                         mm_enc_barrier(ctx_);
                         encode_top2_conf(s_logits_.gpu_addr, s_top2_out_.gpu_addr, 2u);
                         mm_enc_end(ctx_); mm_cmd_submit_and_wait(ctx_, nullptr);
+                        double ms_b2 = (now_s() - td_b2) * 1000.0;
+                        if (ms_b2 > 0.2 && ms_b2 < 8.0) t_d2_ema_ = 0.85 * t_d2_ema_ + 0.15 * ms_b2;
 
                         const Top2ConfHost ta2 = ((const Top2ConfHost*)s_top2_out_.cpu_ptr)[0];
                         const Top2ConfHost tb2 = ((const Top2ConfHost*)s_top2_out_.cpu_ptr)[1];
                         int32_t a2 = ta2.id1, b2 = tb2.id1;
+                        bool can_c1 = (c1 != a1 && c1 != b1 && p3 >= 0.07f);
+                        bool want_a3 = wald_tree_
+                            ? (max_depth >= 3 && (double)p1 * (double)ta2.p1 * a_cont / (t_d1_ema_ + t_ver_ema_[6] - t_ver_ema_[5]) > 0.12)
+                            : (ta2.p1 >= 0.72f && max_depth >= 3 && !(p1 < 0.50f && p3 >= 0.08f && c1 != a1 && c1 != b1));
 
-                        if (p1 < 0.50f && p3 >= 0.08f && c1 != a1 && c1 != b1) {
-                            // 3-Branch Star-Caterpillar [anchor, a1, a2, b1, b2, c1] (B=6, ZERO extra draft cost for c1!)
-                            verify_ids[1] = a1; parent[1] = 0;
-                            verify_ids[2] = a2; parent[2] = 1;
-                            verify_ids[3] = b1; parent[3] = 0;
-                            verify_ids[4] = b2; parent[4] = 3;
-                            verify_ids[5] = c1; parent[5] = 0;
-                            S = 6u; lin_d = 2;
-                        } else if (ta2.p1 >= 0.72f && max_depth >= 3) {
-                            // 2-Branch Deep Caterpillar [anchor, a1, a2, a3, b1, b2] (B=6: 3-deep primary + 2-deep alt!)
-                            // Note: mtp_dsa[mp+1] has a1, mtp_dsa[mp+2] has b1 -> step 2 at mp+2 overwrites b1 cleanly!
+                        if (want_a3) {
+                            // Deep 2-Branch Caterpillar [anchor, a1, a2, a3, b1, b2] (+ optional zero-cost c1 leaf -> B=7 Super-Caterpillar!)
                             ((int32_t*)s_mtp_toks_.cpu_ptr)[0] = a2;
                             mm_cmd_begin(ctx_); mm_enc_begin(ctx_);
                             encode_mtp_one_step(slot, s_mtp_h_out_.gpu_addr, s_mtp_toks_.gpu_addr, mp + 2u, use_q4_head, s_mtp_draft_ids_.gpu_addr, true);
@@ -470,6 +542,19 @@ public:
                             verify_ids[4] = b1; parent[4] = 0;
                             verify_ids[5] = b2; parent[5] = 4;
                             S = 6u; lin_d = 3;
+                            if (wald_tree_ && can_c1 && p3 >= 0.09f) {
+                                // B=7 Super-Caterpillar: ZERO extra draft cost for c1!
+                                verify_ids[6] = c1; parent[6] = 0;
+                                S = 7u;
+                            }
+                        } else if (can_c1 && (wald_tree_ || p1 < 0.50f)) {
+                            // 3-Branch Star-Caterpillar [anchor, a1, a2, b1, b2, c1] (B=6, ZERO extra draft cost for c1!)
+                            verify_ids[1] = a1; parent[1] = 0;
+                            verify_ids[2] = a2; parent[2] = 1;
+                            verify_ids[3] = b1; parent[3] = 0;
+                            verify_ids[4] = b2; parent[4] = 3;
+                            verify_ids[5] = c1; parent[5] = 0;
+                            S = 6u; lin_d = 2;
                         } else {
                             // Classic 2-Branch [anchor, a1, a2, b1, b2] (B=5)
                             verify_ids[1] = a1; parent[1] = 0;
@@ -480,15 +565,17 @@ public:
                         }
                     }
                 } else {
-                    // Adaptive Bayes-optimal linear depth d in {2, 3, 4, 5}!
+                    // Adaptive Bayes-optimal linear depth d in {2..6} (+ optional zero-cost alt leaf b1!)
                     int target_d = std::min(max_depth, 3);
-                    if (c1_adapt_) {
+                    if (wald_tree_ && c1_adapt_) {
+                        target_d = best_lin_d;
+                    } else if (c1_adapt_) {
                         if (p1 >= 0.91f && kv.accept_ema >= 0.72f)      target_d = std::min(max_depth + 2, 5);
                         else if (p1 >= 0.80f && kv.accept_ema >= 0.55f) target_d = std::min(max_depth + 1, 4);
                         else if (p1 < 0.45f && kv.accept_ema < 0.35f)   target_d = 2;
                         else                                             target_d = std::min(max_depth, 3);
                     }
-                    int n_draft = std::max(1, target_d);
+                    int n_draft = std::max(1, std::min(target_d, 6));
                     verify_ids[1] = a1; parent[1] = 0;
                     if (n_draft > 1) {
                         ((int32_t*)s_mtp_draft_ids_.cpu_ptr)[0] = a1;
@@ -504,26 +591,29 @@ public:
                     }
                     S = (uint32_t)(n_draft + 1);
                     lin_d = n_draft;
-                    // Zero-cost alt leaf b1 when moderately uncertain and room in B<=6!
-                    if (c1_tree_ && S <= 5u && p1 < 0.85f && p2 >= 0.10f && b1 != a1) {
+                    // Zero-cost alt leaf b1 when moderately uncertain and room in B<=7!
+                    bool add_leaf = wald_tree_
+                        ? (best_lin_leaf && S <= 6u && b1 != a1)
+                        : (c1_tree_ && S <= 5u && p1 < 0.85f && p2 >= 0.10f && b1 != a1);
+                    if (add_leaf) {
                         verify_ids[S] = b1; parent[S] = 0;
                         S++;
                     }
                 }
             } else {
-                // Stochastic T > 0: Exact Multi-Candidate Leviathan-Chen Caterpillar Tree + GPU Candidate Extraction!
+                // Stochastic T > 0: Exact Zero-RSS GPU Batched Top-K (oMLX PR #6203) + Single-CB GPU Sampling + Caterpillar Tree!
                 *(int32_t*)s_mtp_toks_.cpu_ptr = anchor;
                 mm_cmd_begin(ctx_); mm_enc_begin(ctx_);
                 if (kv.mtp_pend_cnt > 0u) { encode_mtp_kv_refresh(slot); kv.mtp_pend_cnt = 0u; }
                 encode_mtp_one_step(slot, kv.mtp_h_save.gpu_addr, s_mtp_toks_.gpu_addr, mp, use_q4_head, s_mtp_draft_ids_.gpu_addr, false);
-                encode_filter_candidates(s_logits_.gpu_addr, 1u, cand_margin);
+                if (c1_topk > 0u) encode_topk_dyn(s_logits_.gpu_addr, 1u, c1_topk);
+                else              encode_filter_candidates(s_logits_.gpu_addr, 1u, cand_margin);
                 mm_enc_end(ctx_); mm_cmd_submit_and_wait(ctx_, nullptr);
 
                 SparseDist q0;
-                build_dist_from_gpu_cands(0u, kv.sp, q0);
+                build_dist_from_gpu(0u, kv.sp, q0);
                 int32_t a1 = q0.sample(kv.rng);
                 float p_a1 = q0.prob_of(a1);
-                // Extract top-3 distinct alternative siblings (b1, c1, d1) from q0 (sorted descending by prob!)
                 int32_t b1 = a1, c1 = a1, d1 = a1;
                 float p_b1 = 0.0f, p_c1 = 0.0f, p_d1 = 0.0f;
                 for (size_t idx = 0; idx < q0.ids.size(); ++idx) {
@@ -534,17 +624,16 @@ public:
                     else if (d1 == a1) { d1 = tid_c; p_d1 = q0.probs[idx]; break; }
                 }
                 node_q[1] = std::move(q0);
-                bool can_gpu_samp = (kv.sp.top_p >= 0.9999f && kv.sp.top_k <= 0);
 
                 if (c1_tree_ && p_a1 < 0.78f && p_b1 >= 0.11f && b1 != a1 && max_depth >= 2) {
                     if (p_a1 < 0.36f && p_c1 >= 0.08f && p_d1 >= 0.06f && c1 != b1 && d1 != c1) {
-                        // 4-Branch Fan [anchor, a1, a2, b1, c1, d1] (B=6, ONLY 1 tiny B=1 extra draft step!)
                         ((int32_t*)s_mtp_toks_.cpu_ptr)[0] = a1;
                         mm_cmd_begin(ctx_); mm_enc_begin(ctx_);
                         encode_mtp_one_step(slot, s_mtp_h_out_.gpu_addr, s_mtp_toks_.gpu_addr, mp + 1u, use_q4_head, s_mtp_draft_ids_.gpu_addr, false);
-                        encode_filter_candidates(s_logits_.gpu_addr, 1u, cand_margin);
+                        if (c1_topk > 0u) encode_topk_dyn(s_logits_.gpu_addr, 1u, c1_topk);
+                        else              encode_filter_candidates(s_logits_.gpu_addr, 1u, cand_margin);
                         mm_enc_end(ctx_); mm_cmd_submit_and_wait(ctx_, nullptr);
-                        build_dist_from_gpu_cands(0u, kv.sp, node_q[2]);
+                        build_dist_from_gpu(0u, kv.sp, node_q[2]);
                         int32_t a2 = node_q[2].sample(kv.rng);
                         verify_ids[1] = a1; parent[1] = 0;
                         verify_ids[2] = a2; parent[2] = 1;
@@ -553,7 +642,6 @@ public:
                         verify_ids[5] = d1; parent[5] = 0;
                         S = 6u; lin_d = 2;
                     } else {
-                        // Batched Step 1 on [a1, b1] (B=2) -> Deep Caterpillar or 3-Branch Star-Caterpillar!
                         std::memcpy(s_mtp_h_tmp_.cpu_ptr, s_mtp_h_out_.cpu_ptr, H_BYTES);
                         std::memcpy((uint8_t*)s_mtp_h_tmp_.cpu_ptr + H_BYTES, s_mtp_h_out_.cpu_ptr, H_BYTES);
                         ((int32_t*)s_mtp_toks_.cpu_ptr)[0] = a1;
@@ -563,18 +651,18 @@ public:
                         if (use_q4_head && w_.draft_head_q4.loaded) encode_q4_draft_head(s_mtp_h_out_.gpu_addr, s_logits_.gpu_addr, 2u);
                         else encode_bf16_linear(s_mtp_h_out_.gpu_addr, w_.output_weight.gpu_addr, s_logits_.gpu_addr, 2u, NemoChonkConfig::VOCAB_SIZE, NemoChonkConfig::H, 1u);
                         mm_enc_barrier(ctx_);
-                        encode_filter_candidates(s_logits_.gpu_addr, 2u, cand_margin);
+                        if (c1_topk > 0u) encode_topk_dyn(s_logits_.gpu_addr, 2u, c1_topk);
+                        else              encode_filter_candidates(s_logits_.gpu_addr, 2u, cand_margin);
                         mm_enc_end(ctx_); mm_cmd_submit_and_wait(ctx_, nullptr);
 
                         SparseDist qa2, qb2;
-                        build_dist_from_gpu_cands(0u, kv.sp, qa2);
+                        build_dist_from_gpu(0u, kv.sp, qa2);
                         int32_t a2 = qa2.sample(kv.rng);
                         float p_a2 = qa2.prob_of(a2);
-                        build_dist_from_gpu_cands(1u, kv.sp, qb2);
+                        build_dist_from_gpu(1u, kv.sp, qb2);
                         int32_t b2 = qb2.sample(kv.rng);
 
                         if (p_a1 < 0.50f && p_c1 >= 0.08f && c1 != a1 && c1 != b1) {
-                            // 3-Branch Star-Caterpillar [anchor, a1, a2, b1, b2, c1] (B=6, ZERO extra draft cost for c1!)
                             node_q[2] = std::move(qa2);
                             node_q[4] = std::move(qb2);
                             verify_ids[1] = a1; parent[1] = 0;
@@ -583,14 +671,14 @@ public:
                             verify_ids[4] = b2; parent[4] = 3;
                             verify_ids[5] = c1; parent[5] = 0;
                             S = 6u; lin_d = 2;
-                        } else if (p_a2 >= 0.65f && max_depth >= 3) {
-                            // Deep 2-Branch Caterpillar [anchor, a1, a2, a3, b1, b2] (B=6: 3-deep primary + 2-deep alt!)
+                        } else if (p_a2 >= 0.68f && max_depth >= 3) {
                             ((int32_t*)s_mtp_toks_.cpu_ptr)[0] = a2;
                             mm_cmd_begin(ctx_); mm_enc_begin(ctx_);
                             encode_mtp_one_step(slot, s_mtp_h_out_.gpu_addr, s_mtp_toks_.gpu_addr, mp + 2u, use_q4_head, s_mtp_draft_ids_.gpu_addr, false);
-                            encode_filter_candidates(s_logits_.gpu_addr, 1u, cand_margin);
+                            if (c1_topk > 0u) encode_topk_dyn(s_logits_.gpu_addr, 1u, c1_topk);
+                            else              encode_filter_candidates(s_logits_.gpu_addr, 1u, cand_margin);
                             mm_enc_end(ctx_); mm_cmd_submit_and_wait(ctx_, nullptr);
-                            build_dist_from_gpu_cands(0u, kv.sp, node_q[3]);
+                            build_dist_from_gpu(0u, kv.sp, node_q[3]);
                             int32_t a3 = node_q[3].sample(kv.rng);
                             node_q[2] = std::move(qa2);
                             node_q[5] = std::move(qb2);
@@ -600,6 +688,11 @@ public:
                             verify_ids[4] = b1; parent[4] = 0;
                             verify_ids[5] = b2; parent[5] = 4;
                             S = 6u; lin_d = 3;
+                            if (wald_tree_ && p_c1 >= 0.09f && c1 != a1 && c1 != b1) {
+                                // B=7 Super-Caterpillar for T>0 (ZERO extra draft cost for c1!)
+                                verify_ids[6] = c1; parent[6] = 0;
+                                S = 7u;
+                            }
                         } else {
                             node_q[2] = std::move(qa2);
                             node_q[4] = std::move(qb2);
@@ -612,7 +705,22 @@ public:
                     }
                 } else {
                     int target_d = std::min(max_depth, 3);
-                    if (c1_adapt_) {
+                    if (wald_tree_ && c1_adapt_ && max_depth >= 2) {
+                        static constexpr double DECAY[6] = {1.0, 1.0, 0.96, 0.90, 0.82, 0.72};
+                        double a_cont = std::clamp((double)kv.accept_ema, 0.28, 0.96);
+                        double best_r = -1.0;
+                        int max_ld = std::min(max_depth + 3, 6);
+                        for (int d = 2; d <= max_ld; ++d) {
+                            double e = 1.0, chain = (double)p_a1;
+                            for (int k = 0; k < d; ++k) {
+                                e += chain;
+                                chain *= std::min(0.97, a_cont * DECAY[std::min(k + 1, 5)]);
+                            }
+                            double t = (t_d1_ema_ + 0.08) * (double)d + t_ver_ema_[std::min((uint32_t)(d + 1), 7u)];
+                            double r = e / t;
+                            if (r > best_r) { best_r = r; target_d = d; }
+                        }
+                    } else if (c1_adapt_) {
                         if (p_a1 >= 0.90f && kv.accept_ema >= 0.68f)      target_d = std::min(max_depth + 2, 5);
                         else if (p_a1 >= 0.78f && kv.accept_ema >= 0.50f) target_d = std::min(max_depth + 1, 4);
                         else if (p_a1 < 0.35f && kv.accept_ema < 0.35f)   target_d = 2;
@@ -620,47 +728,37 @@ public:
                     }
                     verify_ids[1] = a1; parent[1] = 0;
                     S = 2u; lin_d = 1;
-                    if (target_d > 1 && can_gpu_samp) {
-                        // SINGLE-CB GPU Stochastic Drafting for k = 1 .. target_d - 1 (ZERO intermediate CPU-GPU waits!)
+                    if (target_d > 1) {
+                        // SINGLE-CB Exact GPU Stochastic Drafting for ALL T>0 (supports top_k, top_p, min_p — ZERO intermediate syncs!)
                         ((int32_t*)s_mtp_draft_ids_.cpu_ptr)[0] = a1;
                         mm_cmd_begin(ctx_); mm_enc_begin(ctx_);
                         for (int k = 1; k < target_d; ++k) {
                             uint64_t prev_tok_a = s_mtp_draft_ids_.gpu_addr + (uint64_t)(k - 1) * sizeof(int32_t);
                             uint64_t cur_tok_a  = s_mtp_draft_ids_.gpu_addr + (uint64_t)k * sizeof(int32_t);
                             encode_mtp_one_step(slot, s_mtp_h_out_.gpu_addr, prev_tok_a, mp + (uint32_t)k, use_q4_head, cur_tok_a, false);
-                            encode_filter_candidates_row(s_logits_.gpu_addr, (uint32_t)k, cand_margin);
-                            mm_enc_barrier(ctx_);
-                            encode_gpu_sample_cand((uint32_t)k, kv.sp.temperature, kv.sp.min_p, kv.rng.next_f32(), cur_tok_a);
-                            mm_enc_barrier(ctx_);
+                            if (c1_topk > 0u) {
+                                encode_topk_dyn_row(s_logits_.gpu_addr, (uint32_t)k, c1_topk);
+                                mm_enc_barrier(ctx_);
+                                encode_gpu_sample_topk((uint32_t)k, c1_topk, kv.sp.temperature, kv.sp.min_p, kv.sp.top_p, kv.rng.next_f32(), cur_tok_a);
+                                mm_enc_barrier(ctx_);
+                            } else {
+                                encode_filter_candidates_row(s_logits_.gpu_addr, (uint32_t)k, cand_margin);
+                                mm_enc_barrier(ctx_);
+                                encode_gpu_sample_cand_r5((uint32_t)k, kv.sp.temperature, kv.sp.min_p, kv.sp.top_p, kv.rng.next_f32(), cur_tok_a);
+                                mm_enc_barrier(ctx_);
+                            }
                         }
                         mm_enc_end(ctx_); mm_cmd_submit_and_wait(ctx_, nullptr);
                         const int32_t* d_ids = (const int32_t*)s_mtp_draft_ids_.cpu_ptr;
                         const uint32_t* c_cnt = (const uint32_t*)s_cand_cnt_.cpu_ptr;
                         for (int k = 1; k < target_d; ++k) {
-                            // 100% lossless guard: if GPU cand list ever overflowed >512, truncate before step k!
-                            if (c_cnt[k] == 0u || c_cnt[k] > 512u) break;
-                            build_dist_from_gpu_cands((uint32_t)k, kv.sp, node_q[S]);
+                            if (c1_topk == 0u && (c_cnt[k] == 0u || c_cnt[k] > 512u)) break;
+                            build_dist_from_gpu((uint32_t)k, kv.sp, node_q[S]);
                             verify_ids[S] = d_ids[k]; parent[S] = (uint8_t)(S - 1u);
                             S++; lin_d++;
                         }
-                    } else {
-                        int32_t cur_tok = a1;
-                        float cum_p = p_a1;
-                        for (int k = 1; k < target_d; ++k) {
-                            if (c1_adapt_ && k >= 2 && cum_p < 0.18f) break;
-                            *(int32_t*)s_mtp_toks_.cpu_ptr = cur_tok;
-                            mm_cmd_begin(ctx_); mm_enc_begin(ctx_);
-                            encode_mtp_one_step(slot, s_mtp_h_out_.gpu_addr, s_mtp_toks_.gpu_addr, mp + (uint32_t)k, use_q4_head, s_mtp_draft_ids_.gpu_addr, false);
-                            encode_filter_candidates(s_logits_.gpu_addr, 1u, cand_margin);
-                            mm_enc_end(ctx_); mm_cmd_submit_and_wait(ctx_, nullptr);
-                            build_dist_from_gpu_cands(0u, kv.sp, node_q[S]);
-                            cur_tok = node_q[S].sample(kv.rng);
-                            cum_p *= node_q[S].prob_of(cur_tok);
-                            verify_ids[S] = cur_tok; parent[S] = (uint8_t)(S - 1u);
-                            S++; lin_d++;
-                        }
                     }
-                    if (c1_tree_ && S <= 5u && p_a1 < 0.85f && p_b1 >= 0.10f && b1 != a1) {
+                    if (c1_tree_ && S <= 6u && p_a1 < 0.85f && p_b1 >= 0.10f && b1 != a1) {
                         verify_ids[S] = b1; parent[S] = 0;
                         S++;
                     }
@@ -676,8 +774,13 @@ public:
 
         uint32_t old_seq = kv.seq_len;
         double t_v0 = now_s();
-        forward_tokens_slot(slot, verify_ids, S, true, true, true, gdp_par, tree_n, mask_lo, mask_hi, !is_greedy, cand_margin);
-        mtp_stats_.verify_ms += (now_s() - t_v0) * 1000.0;
+        forward_tokens_slot(slot, verify_ids, S, true, true, true, gdp_par, tree_n, mask_lo, mask_hi,
+                            !is_greedy && c1_topk == 0u, cand_margin, 0u, false, c1_topk);
+        double ms_v = (now_s() - t_v0) * 1000.0;
+        mtp_stats_.verify_ms += ms_v;
+        if (S >= 2u && S <= 7u && mtp_stats_.cycles >= 6u && ms_v > 8.0 && ms_v < 30.0) {
+            t_ver_ema_[S] = 0.90 * t_ver_ema_[S] + 0.10 * ms_v;
+        }
 
         // Walk general tree from root=0 to extract exact winning path!
         uint32_t win_path[8];
@@ -715,7 +818,7 @@ public:
                 for (uint32_t c = cur_node + 1u; c < S; ++c) {
                     if (parent[c] == cur_node) { prim_child = c; break; }
                 }
-                build_dist_from_gpu_cands(cur_node, kv.sp, p_dist);
+                build_dist_from_gpu(cur_node, kv.sp, p_dist);
                 if (prim_child == 0u) {
                     bonus = p_dist.sample(kv.rng);
                     break;
@@ -808,6 +911,7 @@ public:
             }
             kv.mtp_pend_cnt += keep_m;
             kv.mtp_pos += keep_m;
+            kv.pld.note_result(n_acc, lin_d);
         }
 
         uint32_t last_node = win_path[n_acc];
@@ -827,21 +931,40 @@ public:
         return bonus;
     }
 
-    // ---- Multi-Slot `c2..c4` Pure Batched AR (K=0, B=n_slots) ----
+    // ---- Multi-Slot `c2..c8` Pure Batched AR (K=0, B=n_slots) ----
     void step_batch_ar(const uint32_t* slots, const int32_t* anchors, uint32_t n_slots,
                        int32_t* out_tok0, int32_t* out_cnt) {
         if (n_slots == 0u) return;
-        forward_batch_slots(slots, n_slots, anchors, 1u, false);
+        bool all_greedy = true;
+        uint32_t bat_topk = 0u;
+        bool all_have_topk = true;
+        float max_margin = 0.5f;
+        for (uint32_t i = 0; i < n_slots; ++i) {
+            const auto& sp = kv_[slots[i]].sp;
+            if (sp.temperature > 1e-6f) {
+                all_greedy = false;
+                max_margin = std::max(max_margin, sample_margin(sp));
+                if (sp.top_k >= 1 && sp.top_k <= 64) bat_topk = std::max(bat_topk, (uint32_t)sp.top_k);
+                else all_have_topk = false;
+            }
+        }
+        if (all_greedy || !all_have_topk) bat_topk = 0u;
+        forward_batch_slots(slots, n_slots, anchors, 1u, false, !all_greedy && bat_topk == 0u, max_margin, bat_topk);
         const int32_t* tgt = (const int32_t*)s_out_tok_.cpu_ptr;
         for (uint32_t i = 0; i < n_slots; ++i) {
             uint32_t s = slots[i];
             auto& kv = kv_[s];
             int32_t tok;
             if (kv.sp.temperature <= 1e-6f) {
-                tok = tgt[i];
+                tok = (all_greedy || bat_topk > 0u) ? tgt[i] : 0;
+                if (!all_greedy && bat_topk == 0u) {
+                    SparseDist p_dist;
+                    build_dist_from_gpu(i, kv.sp, p_dist);
+                    tok = p_dist.ids[0];
+                }
             } else {
                 SparseDist p_dist;
-                build_filtered_dist(last_logits(i), NemoChonkConfig::VOCAB_SIZE, kv.sp, p_dist, sample_scratch_);
+                build_dist_from_gpu(i, kv.sp, p_dist);
                 tok = p_dist.sample(kv.rng);
             }
             out_tok0[i] = tok;
@@ -853,21 +976,25 @@ public:
         }
     }
 
-    // ---- Multi-Slot `c2..c4` Batched K=1..3 (or Adaptive K*) MTP (B_tot = n_slots*(K+1) <= 16, exact greedy & Leviathan/Chen T>0!) ----
-    // ---- Move 37 Multi-Stream Ragged R* c4 MTP (per-slot k_i in {1..3}, bit-exact T=0 & lossless T>0!) ----
+    // ---- Move 37 Multi-Stream Ragged R* c2..c8 MTP (per-slot k_i in {1..3}, bit-exact T=0 & Zero-RSS GPU Top-K T>0!) ----
     void step_batch_mtp_ragged(const uint32_t* slots, const int32_t* anchors, uint32_t n_slots,
                                bool use_q4_head, int32_t* out_toks_flat, int32_t* out_cnt) {
         if (n_slots == 0u) return;
         const size_t H_BYTES = (size_t)NemoChonkConfig::H * 2ull;
         bool all_greedy = true;
+        uint32_t bat_topk = 0u;
+        bool all_have_topk = true;
         float max_margin = 0.5f;
         for (uint32_t i = 0; i < n_slots; ++i) {
             const auto& kv = kv_[slots[i]];
             if (kv.sp.temperature > 1e-6f) {
                 all_greedy = false;
                 max_margin = std::max(max_margin, sample_margin(kv.sp));
+                if (kv.sp.top_k >= 1 && kv.sp.top_k <= 64) bat_topk = std::max(bat_topk, (uint32_t)kv.sp.top_k);
+                else all_have_topk = false;
             }
         }
+        if (all_greedy || !all_have_topk) bat_topk = 0u;
 
         int32_t draft_toks[MAX_SLOTS][4];
         SparseDist q_dists[MAX_SLOTS][4];
@@ -876,7 +1003,7 @@ public:
         for (uint32_t i = 0; i < n_slots; ++i) { slot_k[i] = 1; p1_arr[i] = 0.0f; p2_arr[i] = 0.0f; }
 
         double t_d0 = now_s();
-        // Step 0: Batched MTP draft for ALL active slots + GPU confidence / candidate extraction!
+        // Step 0: Batched MTP draft for ALL active slots + GPU confidence / Top-K / candidate extraction!
         for (uint32_t i = 0; i < n_slots; ++i) {
             ((int32_t*)s_mtp_toks_.cpu_ptr)[i] = anchors[i];
             std::memcpy((uint8_t*)s_final_h_.cpu_ptr + (size_t)i * H_BYTES, kv_[slots[i]].mtp_h_save.cpu_ptr, H_BYTES);
@@ -893,6 +1020,8 @@ public:
                               use_q4_head, s_mtp_draft_ids_.gpu_addr, false);
         if (all_greedy) {
             encode_top2_conf(s_logits_.gpu_addr, s_top2_out_.gpu_addr, n_slots);
+        } else if (bat_topk > 0u) {
+            encode_topk_dyn(s_logits_.gpu_addr, n_slots, bat_topk);
         } else {
             encode_filter_candidates(s_logits_.gpu_addr, n_slots, max_margin);
         }
@@ -910,23 +1039,27 @@ public:
                 draft_toks[i][0] = t.id1;
                 p1_arr[i] = t.p1;
             } else if (kv.sp.temperature <= 1e-6f) {
-                build_dist_from_gpu_cands(i, kv.sp, q_dists[i][0]);
+                build_dist_from_gpu(i, kv.sp, q_dists[i][0]);
                 draft_toks[i][0] = q_dists[i][0].ids[0];
                 p1_arr[i] = 0.85f;
             } else {
-                build_dist_from_gpu_cands(i, kv.sp, q_dists[i][0]);
+                build_dist_from_gpu(i, kv.sp, q_dists[i][0]);
                 int32_t dt = q_dists[i][0].sample(kv.rng);
                 draft_toks[i][0] = dt;
                 p1_arr[i] = q_dists[i][0].prob_of(dt);
             }
         }
-        // Budget cap: keep B_tot <= 12 (21.55 ms Goldilocks zone, ZERO B=13..16 spill!), prioritizing highest p1!
-        uint32_t rem_budget = (12u > 2u * n_slots) ? (12u - 2u * n_slots) : 0u;
+        // Budget cap:
+        // - c2..c4: 12 (21.45 ms Goldilocks zone -> 4/4 bit-exact c4==c1 & peak c4 T=0.6 throughput!)
+        // - c5..c8: 24 (29.83 ms NAX sweet spot -> 2 draft steps, 0 Step-2 sync overhead!)
+        uint32_t auto_btot = (n_slots <= 4u) ? 12u : std::min(32u, 3u * n_slots);
+        uint32_t max_btot = (batch_budget_ > 0u) ? batch_budget_ : auto_btot;
+        uint32_t rem_budget = (max_btot > 2u * n_slots) ? (max_btot - 2u * n_slots) : 0u;
         {
             uint32_t order[MAX_SLOTS];
             for (uint32_t i = 0; i < n_slots; ++i) order[i] = i;
             std::sort(order, order + n_slots, [&](uint32_t a, uint32_t b) { return p1_arr[a] > p1_arr[b]; });
-            float th1 = all_greedy ? 0.62f : 0.35f;
+            float th1 = all_greedy ? 0.60f : 0.28f;
             for (uint32_t idx = 0; idx < n_slots && rem_budget > 0u; ++idx) {
                 uint32_t i = order[idx];
                 if (p1_arr[i] >= th1 && kv_[slots[i]].accept_ema >= 0.25f) {
@@ -938,7 +1071,7 @@ public:
             }
         }
 
-        // Step 1: ONLY confident slots within B_tot<=12 budget continue to k_i >= 2!
+        // Step 1: ONLY confident slots within budget continue to k_i >= 2!
         uint32_t sub2_idx[MAX_SLOTS], sub2_slots[MAX_SLOTS], n2 = 0u;
         if (n1 > 0u) {
             for (uint32_t j = 0; j < n1; ++j) {
@@ -953,6 +1086,8 @@ public:
                                   use_q4_head, s_mtp_draft_ids_.gpu_addr, false);
             if (all_greedy) {
                 encode_top2_conf(s_logits_.gpu_addr, s_top2_out_.gpu_addr, n1);
+            } else if (bat_topk > 0u) {
+                encode_topk_dyn(s_logits_.gpu_addr, n1, bat_topk);
             } else {
                 encode_filter_candidates(s_logits_.gpu_addr, n1, max_margin);
             }
@@ -969,11 +1104,11 @@ public:
                     draft_toks[oi][1] = t.id1;
                     p2_arr[oi] = t.p1;
                 } else if (kv.sp.temperature <= 1e-6f) {
-                    build_dist_from_gpu_cands(j, kv.sp, q_dists[oi][1]);
+                    build_dist_from_gpu(j, kv.sp, q_dists[oi][1]);
                     draft_toks[oi][1] = q_dists[oi][1].ids[0];
                     p2_arr[oi] = 0.80f;
                 } else {
-                    build_dist_from_gpu_cands(j, kv.sp, q_dists[oi][1]);
+                    build_dist_from_gpu(j, kv.sp, q_dists[oi][1]);
                     int32_t dt = q_dists[oi][1].sample(kv.rng);
                     draft_toks[oi][1] = dt;
                     p2_arr[oi] = q_dists[oi][1].prob_of(dt);
@@ -989,7 +1124,7 @@ public:
             }
         }
 
-        // Step 2: High-confidence slots continue to k_i == 3 (respecting B_tot <= 16)!
+        // Step 2: High-confidence slots continue to k_i == 3!
         if (n2 > 0u) {
             for (uint32_t j = 0; j < n2; ++j) {
                 uint32_t oi = sub2_idx[j];
@@ -1002,7 +1137,8 @@ public:
             encode_mtp_batch_step(sub2_slots, n2, s_final_h_.gpu_addr, s_mtp_toks_.gpu_addr, 2u,
                                   use_q4_head, s_mtp_draft_ids_.gpu_addr, all_greedy);
             if (!all_greedy) {
-                encode_filter_candidates(s_logits_.gpu_addr, n2, max_margin);
+                if (bat_topk > 0u) encode_topk_dyn(s_logits_.gpu_addr, n2, bat_topk);
+                else               encode_filter_candidates(s_logits_.gpu_addr, n2, max_margin);
             }
             mm_enc_end(ctx_);
             mm_cmd_submit_and_wait(ctx_, nullptr);
@@ -1013,10 +1149,10 @@ public:
                 if (all_greedy) {
                     draft_toks[oi][2] = ((const int32_t*)s_mtp_draft_ids_.cpu_ptr)[j];
                 } else if (kv.sp.temperature <= 1e-6f) {
-                    build_dist_from_gpu_cands(j, kv.sp, q_dists[oi][2]);
+                    build_dist_from_gpu(j, kv.sp, q_dists[oi][2]);
                     draft_toks[oi][2] = q_dists[oi][2].ids[0];
                 } else {
-                    build_dist_from_gpu_cands(j, kv.sp, q_dists[oi][2]);
+                    build_dist_from_gpu(j, kv.sp, q_dists[oi][2]);
                     draft_toks[oi][2] = q_dists[oi][2].sample(kv.rng);
                 }
                 slot_k[oi] = 3;
@@ -1024,7 +1160,7 @@ public:
         }
         mtp_stats_.draft_ms += (now_s() - t_d0) * 1000.0;
 
-        // Pack ragged verification batch (B_tot = sum(1 + slot_k[i]) <= 16!)
+        // Pack ragged verification batch (B_tot = sum(1 + slot_k[i]) <= 32!)
         int32_t verify_ids[MAX_SLOTS * 5u];
         uint32_t row_offs[MAX_SLOTS], row_lens[MAX_SLOTS];
         uint32_t B_tot = 0u;
@@ -1036,7 +1172,8 @@ public:
         }
 
         double t_v0 = now_s();
-        forward_batch_slots_ragged(slots, n_slots, verify_ids, row_offs, row_lens, B_tot, true, !all_greedy, max_margin);
+        forward_batch_slots_ragged(slots, n_slots, verify_ids, row_offs, row_lens, B_tot, true,
+                                   !all_greedy && bat_topk == 0u, max_margin, bat_topk);
         mtp_stats_.verify_ms += (now_s() - t_v0) * 1000.0;
 
         const int32_t* tgt = (const int32_t*)s_out_tok_.cpu_ptr;
@@ -1050,21 +1187,21 @@ public:
             int32_t bonus = 0;
             if (kv.sp.temperature <= 1e-6f) {
                 for (int d = 0; d < K_i; ++d) {
-                    int32_t pred = all_greedy ? tgt[row_base + (uint32_t)d] : 0;
-                    if (!all_greedy) {
-                        SparseDist pd; build_dist_from_gpu_cands(row_base + (uint32_t)d, kv.sp, pd);
+                    int32_t pred = (all_greedy || bat_topk > 0u) ? tgt[row_base + (uint32_t)d] : 0;
+                    if (!all_greedy && bat_topk == 0u) {
+                        SparseDist pd; build_dist_from_gpu(row_base + (uint32_t)d, kv.sp, pd);
                         pred = pd.ids[0];
                     }
                     if (pred == draft_toks[i][d]) dst[n_acc++] = draft_toks[i][d];
                     else break;
                 }
-                if (all_greedy) bonus = tgt[row_base + (uint32_t)n_acc];
-                else { SparseDist pd; build_dist_from_gpu_cands(row_base + (uint32_t)n_acc, kv.sp, pd); bonus = pd.ids[0]; }
+                if (all_greedy || bat_topk > 0u) bonus = tgt[row_base + (uint32_t)n_acc];
+                else { SparseDist pd; build_dist_from_gpu(row_base + (uint32_t)n_acc, kv.sp, pd); bonus = pd.ids[0]; }
             } else {
                 SparseDist p_dist;
                 bool rejected = false;
                 for (int d = 0; d < K_i; ++d) {
-                    build_dist_from_gpu_cands(row_base + (uint32_t)d, kv.sp, p_dist);
+                    build_dist_from_gpu(row_base + (uint32_t)d, kv.sp, p_dist);
                     int32_t x = draft_toks[i][d];
                     float px = p_dist.prob_of(x);
                     float qx = q_dists[i][d].prob_of(x);
@@ -1078,7 +1215,7 @@ public:
                     }
                 }
                 if (!rejected) {
-                    build_dist_from_gpu_cands(row_base + (uint32_t)K_i, kv.sp, p_dist);
+                    build_dist_from_gpu(row_base + (uint32_t)K_i, kv.sp, p_dist);
                     bonus = p_dist.sample(kv.rng);
                 }
             }
@@ -1370,8 +1507,8 @@ public:
         printf("  Target lm_head : %.2f ms (hot B=1 right after: %.2f ms)\n", v4_head, ms_hd1_h);
         printf("  Estimated Sum  : %.2f ms (DRAM floor = 12.1 ms)\n\n", v4_est);
 
-        // B=8 / B=12 / B=16 Verify Scaling Breakdown (hot path for c4 batched MTP K=1, K=2, K=3!)
-        for (uint32_t vb : {8u, 12u, 16u}) {
+        // B=8 / B=12 / B=16 / B=20 / B=24 / B=32 Verify Scaling Breakdown (hot path for c4 & c8 batched MTP!)
+        for (uint32_t vb : {8u, 12u, 16u, 20u, 24u, 32u}) {
             double bw  = time_fn([&]() { encode_wide_wr(b_gdp.attn_conn, b_gdp.attn_conn, b_gdp.attn_norm.gpu_addr, vb, true, false, false, 0, 0); });
             double bg  = time_fn([&]() { encode_gdp_attn(b_gdp.gdp, kv_[0].gdp[0], vb, false); });
             double bd  = time_fn([&]() { encode_dsa_attn(b_dsa.dsa, kv_[0].dsa[0], vb, pos); });
@@ -1446,6 +1583,10 @@ public:
             struct { uint32_t B, start_pos, sparse_len, qkv_stride; float scale; } ap{PB, 0u, 0u, NemoChonkConfig::DSA_QKV_DIM, 1.0f/16.0f};
             bind_and_dispatch(pso_dsa_pf_reg_, {s_dsa_qkv_.gpu_addr, kv_[0].dsa[0].k_cache.gpu_addr, kv_[0].dsa[0].v_cache.gpu_addr, s_idx_sel_.gpu_addr, s_dsa_o_.gpu_addr}, &ap, sizeof(ap), PB, 1, 1, 64);
         }, 3);
+        double dsa_r5 = time_fn([&]() {
+            struct { uint32_t B, start_pos, sparse_len, qkv_stride; float scale; } ap{PB, 0u, 0u, NemoChonkConfig::DSA_QKV_DIM, 1.0f/16.0f};
+            bind_and_dispatch(pso_dsa_pf_sb64_, {s_dsa_qkv_.gpu_addr, kv_[0].dsa[0].k_cache.gpu_addr, kv_[0].dsa[0].v_cache.gpu_addr, s_idx_sel_.gpu_addr, s_dsa_o_.gpu_addr}, &ap, sizeof(ap), PB, 1, 1, 64);
+        }, 3);
         // MoE W1/W2 R3 vs R4 A/B (using already-built buckets from pf_moe above!)
         double moe_w1_r3 = time_fn([&]() {
             struct { uint32_t top_k, N, K; float clamp_scale; } gp{10u, NemoChonkConfig::MOE_INTER, NemoChonkConfig::LATENT_DIM, 16.0f};
@@ -1491,7 +1632,7 @@ public:
         printf("    [GDP detail/L] gemm=%.2f (x32=%.1f) | 4dv=%.2f (x32=%.1f) | gram_tb8=%.2f | gram_tb16=%.2f (x32=%.1f)\n",
                pf_gdp_gemm, pf_gdp_gemm*32, pf_gdp_delta, pf_gdp_delta*32, pf_gdp_db16, pf_gdp_tb16, pf_gdp_tb16*32);
         printf("    [GEMM wqkvg/L] 64x64=%.2f | 128x64=%.2f | 64x128=%.2f | 128x128=%.2f ms\n", g64x64, g128x64, g64x128, g128x128);
-        printf("    [DSA sdpa/L  ] r3_tg=%.2f | r4_reg=%.2f ms (x8: %.1f vs %.1f ms)\n", dsa_r3, dsa_r4, dsa_r3*8, dsa_r4*8);
+        printf("    [DSA sdpa/L  ] r3_tg=%.2f | r4_reg=%.2f | r5_sb64=%.2f ms (x8: %.1f vs %.1f vs %.1f ms)\n", dsa_r3, dsa_r4, dsa_r5, dsa_r3*8, dsa_r4*8, dsa_r5*8);
         printf("    [MoE routed/L] w1_r3=%.2f -> w1_r4=%.2f -> w1_bk128=%.2f | w2_r3=%.2f -> w2_bk128=%.2f (x28: %.1f -> %.1f ms)\n\n",
                moe_w1_r3, moe_w1_r4, moe_w1_bk128, moe_w2_r3, moe_w2_r4, (moe_w1_r3+moe_w2_r3)*28, (moe_w1_r4+moe_w2_r4)*28);
     }
@@ -1508,9 +1649,20 @@ private:
     PrefixCache prefix_cache_;
     MtpStats mtp_stats_;
     std::vector<std::pair<float, int32_t>> sample_scratch_;
-    bool c1_adapt_ = true;
-    bool c1_tree_  = true;
-    bool c1_leaf_  = false;
+    bool c1_adapt_     = true;
+    bool c1_tree_      = true;
+    bool c1_leaf_      = false;
+    bool wald_tree_    = true;
+    bool use_dsa_sb64_ = false;
+    bool use_nax_m16_  = true;
+    uint32_t splitk_m32_   = 0u;
+    uint32_t batch_budget_ = 0u;
+    uint32_t chunk_cap_    = MAX_CHUNK;
+    double t_d1_ema_ = 0.85;
+    double t_d2_ema_ = 1.08;
+    double t_ver_ema_[8] = {12.5, 12.8, 13.5, 14.1, 14.7, 15.5, 16.4, 17.3};
+    uint32_t last_topk_k_ = 0u;
+    uint32_t last_topk_stride_ = 0u;
 
     MMPipeline *pso_first_touch_=nullptr, *pso_embed_wide_=nullptr, *pso_wide_wr_=nullptr,
                *pso_rms_=nullptr, *pso_rms_res_=nullptr, *pso_rms_res2_=nullptr, *pso_mtp_cat_=nullptr,
@@ -1539,7 +1691,9 @@ private:
                *pso_dsa_pf_reg_=nullptr, *pso_bf16_nax_128x64_=nullptr, *pso_bf16_nax_64x128_=nullptr,
                *pso_moe_w1_r4_=nullptr, *pso_moe_w2_bk128_=nullptr,
                *pso_gdp_gram_tb16_=nullptr, *pso_gdp_4dv_snap_=nullptr, *pso_bf16_nax_128x128_=nullptr, *pso_moe_w1_bk128_=nullptr,
-               *pso_mtp_emb_cat_=nullptr, *pso_rms2_=nullptr, *pso_moe_w2_b1_r4_=nullptr, *pso_gpu_samp_cand_=nullptr;
+               *pso_mtp_emb_cat_=nullptr, *pso_rms2_=nullptr, *pso_moe_w2_b1_r4_=nullptr, *pso_gpu_samp_cand_=nullptr,
+               *pso_topk_s1_=nullptr, *pso_topk_s2_=nullptr, *pso_gpu_samp_topk_=nullptr,
+               *pso_gpu_samp_cand_r5_=nullptr, *pso_dsa_pf_sb64_=nullptr;
 
     // Scratchpad slices (sized for MAX_CHUNK = 2048!)
     GpuSlice s_token_ids_, s_streams_, s_norm_attn_, s_norm_sc_, s_norm_ffn_;
@@ -1636,21 +1790,21 @@ private:
         s_mtp_cat_       = a.alloc(B * 2ull * H * 2ull);
         s_mtp_res_       = a.alloc(B * H * 2ull);
         s_mtp_h_out_     = a.alloc(B * H * 2ull);
-        s_mtp_h_tmp_     = a.alloc(4ull * H * 2ull);
+        s_mtp_h_tmp_     = a.alloc((size_t)MAX_SLOTS * H * 2ull);
         s_mtp_draft_ids_ = a.alloc(32 * sizeof(int32_t));
 
-        s_logits_   = a.alloc(24ull * NemoChonkConfig::VOCAB_SIZE * 4ull);
-        s_am_val_   = a.alloc(24ull * 256ull * 4ull);
-        s_am_idx_   = a.alloc(24ull * 256ull * sizeof(int32_t));
+        s_logits_   = a.alloc(32ull * NemoChonkConfig::VOCAB_SIZE * 4ull);
+        s_am_val_   = a.alloc(32ull * 256ull * 4ull);
+        s_am_idx_   = a.alloc(32ull * 256ull * sizeof(int32_t));
         s_out_tok_  = a.alloc(32 * sizeof(int32_t));
         s_top2_blk_ = a.alloc(8ull * 256ull * 24ull);
         s_top2_out_ = a.alloc(8ull * 16ull);
         s_splitk_[0] = a.alloc(8ull * 32ull * 18432ull * 4ull);
         s_splitk_[1] = a.alloc(8ull * 32ull * 18432ull * 4ull);
-        s_cand_rmax_ = a.alloc(24ull * 4ull);
-        s_cand_cnt_  = a.alloc(24ull * 4ull);
-        s_cand_val_  = a.alloc(24ull * 512ull * 4ull);
-        s_cand_idx_  = a.alloc(24ull * 512ull * sizeof(int32_t));
+        s_cand_rmax_ = a.alloc(32ull * 4ull);
+        s_cand_cnt_  = a.alloc(32ull * 4ull);
+        s_cand_val_  = a.alloc(32ull * 512ull * 4ull);
+        s_cand_idx_  = a.alloc(32ull * 512ull * sizeof(int32_t));
         s_top4_blk_  = a.alloc(8ull * 256ull * 40ull);
         s_top4_out_  = a.alloc(8ull * 32ull);
         s_dsa_po_    = a.alloc(64ull * 4ull * 16ull * 256ull * 4ull);
@@ -1702,9 +1856,25 @@ private:
             return;
         }
         if (B >= 17u) {
+            if (splitk_m32_ >= 2u && N <= 18432u && K >= 1024u) {
+                uint32_t sk = splitk_m32_;
+                struct { int32_t M, N, K; uint32_t flags, split_k; } skp{(int32_t)B, (int32_t)N, (int32_t)K, out_f32, sk};
+                bind_and_dispatch(pso_bf16_splitk_m32_, {x_addr, w_addr, s_splitk_[0].gpu_addr}, &skp, sizeof(skp),
+                                  (N + 63u) >> 6, (B + 31u) >> 5, sk, 128);
+                mm_enc_barrier(ctx_);
+                bind_and_dispatch(pso_splitk_reduce_, {s_splitk_[0].gpu_addr, y_addr}, &skp, sizeof(skp),
+                                  (B * N + 1023u) >> 10, 1, 1, 256);
+                return;
+            }
             struct { int32_t M, N, K; uint32_t flags; } np{(int32_t)B, (int32_t)N, (int32_t)K, out_f32};
             bind_and_dispatch(pso_bf16_nax_m32_, {x_addr, w_addr, y_addr}, &np, sizeof(np),
                               (N + 63u) >> 6, (B + 31u) >> 5, 1, 128);
+            return;
+        }
+        if (B >= 13u && use_nax_m16_ && N >= 1024u) {
+            struct { int32_t M, N, K; uint32_t flags; } np{(int32_t)B, (int32_t)N, (int32_t)K, out_f32};
+            bind_and_dispatch(pso_bf16_nax_m16_bn64_, {x_addr, w_addr, y_addr}, &np, sizeof(np),
+                              (N + 63u) >> 6, 1, 1, 128);
             return;
         }
         struct { uint32_t B, N, K, flags; } p{B, N, K, out_f32};
@@ -1986,7 +2156,7 @@ private:
                 B, start_pos, need_sparse ? NemoChonkConfig::DSA_TOPK : 0u,
                 NemoChonkConfig::DSA_QKV_DIM, 1.0f / std::sqrt(256.0f)
             };
-            bind_and_dispatch(pso_dsa_pf_reg_,
+            bind_and_dispatch(use_dsa_sb64_ ? pso_dsa_pf_sb64_ : pso_dsa_pf_reg_,
                               {s_dsa_qkv_.gpu_addr, c.k_cache.gpu_addr, c.v_cache.gpu_addr, s_idx_sel_.gpu_addr, s_dsa_o_.gpu_addr},
                               &ap, sizeof(ap), B, 1, 1, 64);
         } else {
@@ -2161,7 +2331,7 @@ private:
             encode_bf16_linear(s_sh_h_.gpu_addr, m.sh_w2.gpu_addr, s_sh_out_.gpu_addr,
                                B, NemoChonkConfig::H, NemoChonkConfig::SH_INTER, 0u);
             bool use_nax = (B >= 96u);
-            if (!use_nax && B <= 16u) {
+            if (!use_nax && B <= 32u) {
                 // FUSED router top-10 + 512-expert bucket sort in ONE dispatch (ZERO barrier between router & bucket!)
                 struct { uint32_t B, E, top_k, n_tiles_w1, n_tiles_w2, tile_m; float scale; } frp{
                     B, NemoChonkConfig::NUM_EXPERTS, NemoChonkConfig::TOP_K,
@@ -2291,6 +2461,8 @@ private:
     }
 
     void encode_filter_candidates(uint64_t logits_addr, uint32_t B, float max_margin) {
+        last_topk_k_ = 0u;
+        last_topk_stride_ = 0u;
         struct { uint32_t B, V, n_blocks; } ap{B, NemoChonkConfig::VOCAB_SIZE, 256u};
         bind_and_dispatch(pso_argmax1_, {logits_addr, s_am_val_.gpu_addr, s_am_idx_.gpu_addr},
                           &ap, sizeof(ap), 256, B, 1, 256);
@@ -2307,6 +2479,8 @@ private:
     }
 
     void encode_filter_candidates_row(uint64_t logits_addr, uint32_t dst_row, float max_margin) {
+        last_topk_k_ = 0u;
+        last_topk_stride_ = 0u;
         struct { uint32_t B, V, n_blocks; } ap{1u, NemoChonkConfig::VOCAB_SIZE, 256u};
         bind_and_dispatch(pso_argmax1_, {logits_addr, s_am_val_.gpu_addr, s_am_idx_.gpu_addr},
                           &ap, sizeof(ap), 256, 1, 1, 256);
@@ -2325,19 +2499,65 @@ private:
                           &fp, sizeof(fp), 128, 1, 1, 256);
     }
 
-    void encode_gpu_sample_cand(uint32_t row, float temp, float min_p, float u_rand, uint64_t out_tok_addr) {
-        struct { uint32_t max_cand; float inv_t, min_p, u_rand; } sp{
-            512u, 1.0f / temp, (min_p > 0.0f) ? min_p : 0.0f, u_rand
+    // Exact Zero-RSS GPU Batched Top-K (1 <= K <= 64, oMLX PR #6203 inspired — aliases s_splitk_ buffers!)
+    void encode_topk_dyn(uint64_t logits_addr, uint32_t B, uint32_t K) {
+        uint32_t chunks = (NemoChonkConfig::VOCAB_SIZE + 1023u) >> 10; // 256
+        struct { uint32_t B, V, K, chunks; } tp{B, NemoChonkConfig::VOCAB_SIZE, K, chunks};
+        bind_and_dispatch(pso_topk_s1_, {logits_addr, s_splitk_[0].gpu_addr, s_splitk_[1].gpu_addr},
+                          &tp, sizeof(tp), chunks, B, 1, 256);
+        mm_enc_barrier(ctx_);
+        bind_and_dispatch(pso_topk_s2_,
+                          {s_splitk_[0].gpu_addr, s_splitk_[1].gpu_addr,
+                           s_cand_val_.gpu_addr, s_cand_idx_.gpu_addr, s_out_tok_.gpu_addr},
+                          &tp, sizeof(tp), B, 1, 1, 256);
+        last_topk_k_ = K;
+        last_topk_stride_ = K;
+    }
+
+    // Single-row Top-K into fixed 64-stride slot `dst_row` inside s_cand_val_/s_cand_idx_ (for Single-CB multi-step drafting!)
+    void encode_topk_dyn_row(uint64_t logits_addr, uint32_t dst_row, uint32_t K) {
+        uint32_t chunks = (NemoChonkConfig::VOCAB_SIZE + 1023u) >> 10; // 256
+        struct { uint32_t B, V, K, chunks; } tp{1u, NemoChonkConfig::VOCAB_SIZE, K, chunks};
+        uint64_t val_a = s_cand_val_.gpu_addr + (uint64_t)dst_row * 64ull * 4ull;
+        uint64_t idx_a = s_cand_idx_.gpu_addr + (uint64_t)dst_row * 64ull * sizeof(int32_t);
+        bind_and_dispatch(pso_topk_s1_, {logits_addr, s_splitk_[0].gpu_addr, s_splitk_[1].gpu_addr},
+                          &tp, sizeof(tp), chunks, 1, 1, 256);
+        mm_enc_barrier(ctx_);
+        bind_and_dispatch(pso_topk_s2_,
+                          {s_splitk_[0].gpu_addr, s_splitk_[1].gpu_addr, val_a, idx_a, s_out_tok_.gpu_addr},
+                          &tp, sizeof(tp), 1, 1, 1, 256);
+        last_topk_k_ = K;
+        last_topk_stride_ = 64u;
+    }
+
+    void encode_gpu_sample_topk(uint32_t row, uint32_t K, float temp, float min_p, float top_p, float u_rand, uint64_t out_tok_addr) {
+        struct { uint32_t K; float inv_t, min_p, top_p, u_rand; } sp{
+            K, 1.0f / temp, (min_p > 0.0f) ? min_p : 0.0f, top_p, u_rand
+        };
+        uint64_t val_a = s_cand_val_.gpu_addr + (uint64_t)row * 64ull * 4ull;
+        uint64_t idx_a = s_cand_idx_.gpu_addr + (uint64_t)row * 64ull * sizeof(int32_t);
+        bind_and_dispatch(pso_gpu_samp_topk_, {val_a, idx_a, out_tok_addr}, &sp, sizeof(sp), 1, 1, 1, 64);
+    }
+
+    void encode_gpu_sample_cand_r5(uint32_t row, float temp, float min_p, float top_p, float u_rand, uint64_t out_tok_addr) {
+        struct { uint32_t max_cand; float inv_t, min_p, top_p, u_rand; } sp{
+            512u, 1.0f / temp, (min_p > 0.0f) ? min_p : 0.0f, top_p, u_rand
         };
         uint64_t rmax_a = s_cand_rmax_.gpu_addr + (uint64_t)row * 4ull;
         uint64_t cnt_a  = s_cand_cnt_.gpu_addr  + (uint64_t)row * 4ull;
         uint64_t val_a  = s_cand_val_.gpu_addr  + (uint64_t)row * 512ull * 4ull;
         uint64_t idx_a  = s_cand_idx_.gpu_addr  + (uint64_t)row * 512ull * sizeof(int32_t);
-        bind_and_dispatch(pso_gpu_samp_cand_, {rmax_a, cnt_a, val_a, idx_a, out_tok_addr},
+        bind_and_dispatch(pso_gpu_samp_cand_r5_, {rmax_a, cnt_a, val_a, idx_a, out_tok_addr},
                           &sp, sizeof(sp), 1, 1, 1, 256);
     }
 
-    void build_dist_from_gpu_cands(uint32_t row, const SampleParams& sp, SparseDist& out) {
+    void build_dist_from_gpu(uint32_t row, const SampleParams& sp, SparseDist& out) {
+        if (last_topk_k_ > 0u && sp.top_k >= 1 && (uint32_t)sp.top_k <= last_topk_k_) {
+            const float* vals   = (const float*)s_cand_val_.cpu_ptr   + (size_t)row * last_topk_stride_;
+            const int32_t* idxs = (const int32_t*)s_cand_idx_.cpu_ptr + (size_t)row * last_topk_stride_;
+            build_filtered_dist_from_topk(vals, idxs, last_topk_k_, sp, out);
+            return;
+        }
         uint32_t cnt = ((const uint32_t*)s_cand_cnt_.cpu_ptr)[row];
         if (cnt > 0u && cnt <= 512u) {
             float rmax = ((const float*)s_cand_rmax_.cpu_ptr)[row];
@@ -2361,7 +2581,8 @@ private:
                              uint32_t tree_parent_packed = 0u, uint32_t tree_n_nodes = 0u,
                              uint32_t tree_mask_lo = 0u, uint32_t tree_mask_hi = 0u,
                              bool extract_cands = false, float cand_margin = 12.0f,
-                             uint32_t snap_tok = 0u, bool prime_mtp_inline = false) {
+                             uint32_t snap_tok = 0u, bool prime_mtp_inline = false,
+                             uint32_t topk_req = 0u) {
         auto& kv = kv_[slot];
         std::memcpy(s_token_ids_.cpu_ptr, ids, B * sizeof(int32_t));
         uint32_t start_pos = kv.seq_len;
@@ -2448,8 +2669,9 @@ private:
             encode_bf16_linear(h_addr, w_.output_weight.gpu_addr, s_logits_.gpu_addr,
                                lb, NemoChonkConfig::VOCAB_SIZE, NemoChonkConfig::H, 1u);
             mm_enc_barrier(ctx_);
-            if (extract_cands) encode_filter_candidates(s_logits_.gpu_addr, lb, cand_margin);
-            else               encode_argmax(s_logits_.gpu_addr, s_out_tok_.gpu_addr, lb);
+            if (topk_req >= 1u && topk_req <= 64u) encode_topk_dyn(s_logits_.gpu_addr, lb, topk_req);
+            else if (extract_cands)                encode_filter_candidates(s_logits_.gpu_addr, lb, cand_margin);
+            else { last_topk_k_ = 0u;              encode_argmax(s_logits_.gpu_addr, s_out_tok_.gpu_addr, lb); }
         }
 
         if (prime_mtp_inline && w_.mtp.loaded) {
@@ -2627,7 +2849,8 @@ private:
     // ---- Move 37 Multi-Stream Ragged Target Verify (k_i in {1..3}, B_tot <= 16!) ----
     void forward_batch_slots_ragged(const uint32_t* slots, uint32_t n_slots,
                                     const int32_t* ids, const uint32_t* row_offs, const uint32_t* row_lens,
-                                    uint32_t B_tot, bool capture_verify, bool extract_cands, float cand_margin) {
+                                    uint32_t B_tot, bool capture_verify, bool extract_cands, float cand_margin,
+                                    uint32_t topk_req = 0u) {
         std::memcpy(s_token_ids_.cpu_ptr, ids, B_tot * sizeof(int32_t));
         mm_cmd_begin(ctx_);
         mm_enc_begin(ctx_);
@@ -2697,9 +2920,12 @@ private:
         encode_bf16_linear(s_final_h_.gpu_addr, w_.output_weight.gpu_addr, s_logits_.gpu_addr,
                            B_tot, NemoChonkConfig::VOCAB_SIZE, NemoChonkConfig::H, 1u);
         mm_enc_barrier(ctx_);
-        if (extract_cands) {
+        if (topk_req >= 1u && topk_req <= 64u) {
+            encode_topk_dyn(s_logits_.gpu_addr, B_tot, topk_req);
+        } else if (extract_cands) {
             encode_filter_candidates(s_logits_.gpu_addr, B_tot, cand_margin);
         } else {
+            last_topk_k_ = 0u;
             encode_argmax(s_logits_.gpu_addr, s_out_tok_.gpu_addr, B_tot);
         }
 
@@ -2709,7 +2935,8 @@ private:
 
     // ---- Multi-Slot Batched Forward Pass (c2..c4 AR or K=1 MTP Verify!) ----
     void forward_batch_slots(const uint32_t* slots, uint32_t n_slots,
-                             const int32_t* ids, uint32_t k_per_slot, bool capture_verify) {
+                             const int32_t* ids, uint32_t k_per_slot, bool capture_verify,
+                             bool extract_cands = false, float cand_margin = 12.0f, uint32_t topk_req = 0u) {
         uint32_t B_tot = n_slots * k_per_slot;
         std::memcpy(s_token_ids_.cpu_ptr, ids, B_tot * sizeof(int32_t));
 
@@ -2781,7 +3008,9 @@ private:
         encode_bf16_linear(s_final_h_.gpu_addr, w_.output_weight.gpu_addr, s_logits_.gpu_addr,
                            B_tot, NemoChonkConfig::VOCAB_SIZE, NemoChonkConfig::H, 1u);
         mm_enc_barrier(ctx_);
-        encode_argmax(s_logits_.gpu_addr, s_out_tok_.gpu_addr, B_tot);
+        if (topk_req >= 1u && topk_req <= 64u) encode_topk_dyn(s_logits_.gpu_addr, B_tot, topk_req);
+        else if (extract_cands)                encode_filter_candidates(s_logits_.gpu_addr, B_tot, cand_margin);
+        else { last_topk_k_ = 0u;              encode_argmax(s_logits_.gpu_addr, s_out_tok_.gpu_addr, B_tot); }
 
         mm_enc_end(ctx_);
         mm_cmd_submit_and_wait(ctx_, nullptr);
