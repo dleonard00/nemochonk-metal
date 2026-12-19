@@ -62,7 +62,7 @@ private:
 };
 
 struct GdpLayerState {
-    static constexpr int    RING_SLOTS = 8; // cur + up to 6 verify snapshots (zero-replay O(1) rollback!)
+    static constexpr int    RING_SLOTS = 10; // cur + up to 8 verify snapshots + snap_slot=9 (zero-replay 8-gram PLD!)
     static constexpr size_t CONV_ONE   = 3ull * NemoChonkConfig::GDP_QKV_DIM * 2ull;
     static constexpr size_t STATE_ONE  = (size_t)NemoChonkConfig::GDP_HEADS * NemoChonkConfig::GDP_HV * NemoChonkConfig::GDP_HK * 4ull;
 
@@ -98,6 +98,8 @@ struct KVCacheSlot {
     uint32_t pending_gdp_replay = 0;
     float    accept_ema = 0.78f;
     bool     has_mtp = false;
+    bool     allocated = false;
+    uint32_t ngram_cooldown = 0;
 
     SampleParams        sp{};
     XorShift64          rng{42ull};
@@ -106,6 +108,7 @@ struct KVCacheSlot {
     void allocate(MetalArena& arena, uint32_t max_ctx_len, bool with_mtp) {
         max_ctx = max_ctx_len;
         has_mtp = with_mtp;
+        if (allocated) return;
         for (uint32_t i = 0; i < NemoChonkConfig::NUM_GDP_LAYERS; ++i) {
             gdp[i].conv_ring  = arena.alloc((size_t)GdpLayerState::RING_SLOTS * GdpLayerState::CONV_ONE);
             gdp[i].state_ring = arena.alloc((size_t)GdpLayerState::RING_SLOTS * GdpLayerState::STATE_ONE);
@@ -123,7 +126,7 @@ struct KVCacheSlot {
         mtp_h_save  = arena.alloc((size_t)NemoChonkConfig::H * 2ull);
         mtp_pend_h  = arena.alloc(16ull * NemoChonkConfig::H * 2ull);
         mtp_pend_id = arena.alloc(16ull * sizeof(int32_t));
-        reset();
+        allocated = true;
     }
 
     void reset() {
@@ -133,6 +136,7 @@ struct KVCacheSlot {
         mtp_pend_start = 0;
         pending_gdp_replay = 0;
         accept_ema = 0.78f;
+        ngram_cooldown = 0;
         pld.reset();
         for (uint32_t i = 0; i < NemoChonkConfig::NUM_GDP_LAYERS; ++i) {
             gdp[i].cur = 0;

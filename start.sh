@@ -22,7 +22,7 @@ export NEMOCHONK_MODEL_DIR="$MODEL_DIR"
 HOST="${HOST:-0.0.0.0}"
 PORT="${PORT:-8112}"
 MAX_CTX="${MAX_CTX:-24576}"
-SLOTS="${NEMOCHONK_SLOTS:-8}"
+SLOTS="${NEMOCHONK_SLOTS:-16}"
 USE_PY="${NEMOCHONK_USE_PYTHON_SERVER:-0}"
 
 LOG_DIR="$DIR/logs"
@@ -39,7 +39,7 @@ Environment variables:
   HOST                             Bind host (default: 0.0.0.0)
   PORT                             Bind port (default: 8112)
   MAX_CTX                          Max context per slot (default: 24576)
-  NEMOCHONK_SLOTS                  Concurrent KV/GDP slots 1..8 (default: 8)
+  NEMOCHONK_SLOTS                  Concurrent KV/GDP slots 1..16 (default: 16, lazy KV)
   NEMOCHONK_USE_PYTHON_SERVER      Set 1 to fall back to legacy Python server.py (default: 0 -> native C++20 nemochonk-http)
   NEMOCHONK_BATCH_K                Batched concurrent MTP depth: 0..3 or -1 Move 37 Ragged R* (default: -1)
   NEMOCHONK_C1_ADAPT               Adaptive MTP depth d=2..6 (default: 1)
@@ -54,12 +54,16 @@ ensure_env() {
     if [[ ! -d "$DIR/.venv" ]]; then
         uv sync
     fi
+    local need_mlib=0
+    if xcrun --find metal >/dev/null 2>&1 && [[ ! -f "$DIR/build/nemochonk.metallib" ]]; then
+        need_mlib=1
+    fi
     if [[ "$USE_PY" == "1" ]]; then
-        if [[ ! -f "$DIR/build/libnemochonk_metal.dylib" || ! -f "$DIR/build/nemochonk.metallib" ]]; then
+        if [[ ! -f "$DIR/build/libnemochonk_metal.dylib" || "$need_mlib" == "1" ]]; then
             make -j4 all
         fi
     else
-        if [[ ! -f "$DIR/build/nemochonk-http" || ! -f "$DIR/build/nemochonk.metallib" ]]; then
+        if [[ ! -f "$DIR/build/nemochonk-http" || "$need_mlib" == "1" ]]; then
             make -j4 all
         fi
     fi
@@ -82,11 +86,11 @@ cmd_start() {
     fi
     ensure_env
     if [[ "$USE_PY" == "1" ]]; then
-        nohup "$DIR/.venv/bin/python" "$DIR/server.py" \
+        nohup caffeinate -dims "$DIR/.venv/bin/python" "$DIR/server.py" \
             --model-dir "$MODEL_DIR" --host "$HOST" --port "$PORT" --max-ctx "$MAX_CTX" --slots "$SLOTS" "$@" \
             > "$LOGFILE" 2>&1 &
     else
-        nohup "$DIR/build/nemochonk-http" \
+        nohup caffeinate -dims "$DIR/build/nemochonk-http" \
             --repo-dir "$DIR" --model-dir "$MODEL_DIR" --host "$HOST" --port "$PORT" --max-ctx "$MAX_CTX" --slots "$SLOTS" "$@" \
             > "$LOGFILE" 2>&1 &
     fi
@@ -147,7 +151,7 @@ case "${1:-run}" in
             exec "$DIR/.venv/bin/python" "$DIR/server.py" \
                 --model-dir "$MODEL_DIR" --host "$HOST" --port "$PORT" --max-ctx "$MAX_CTX" --slots "$SLOTS" "$@"
         else
-            exec "$DIR/build/nemochonk-http" \
+            exec caffeinate -dims "$DIR/build/nemochonk-http" \
                 --repo-dir "$DIR" --model-dir "$MODEL_DIR" --host "$HOST" --port "$PORT" --max-ctx "$MAX_CTX" --slots "$SLOTS" "$@"
         fi
         ;;

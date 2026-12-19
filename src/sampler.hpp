@@ -291,9 +291,9 @@ public:
     static constexpr uint32_t HT_MASK = HT_SIZE - 1u;
 
     PromptLookupDrafter()
-        : keys3_(HT_SIZE, 0ull), keys4_(HT_SIZE, 0ull), keys6_(HT_SIZE, 0ull),
-          vals3_(HT_SIZE, 0u),   vals4_(HT_SIZE, 0u),   vals6_(HT_SIZE, 0u),
-          gens3_(HT_SIZE, 0u),   gens4_(HT_SIZE, 0u),   gens6_(HT_SIZE, 0u) {}
+        : keys3_(HT_SIZE, 0ull), keys4_(HT_SIZE, 0ull), keys6_(HT_SIZE, 0ull), keys8_(HT_SIZE, 0ull),
+          vals3_(HT_SIZE, 0u),   vals4_(HT_SIZE, 0u),   vals6_(HT_SIZE, 0u),   vals8_(HT_SIZE, 0u),
+          gens3_(HT_SIZE, 0u),   gens4_(HT_SIZE, 0u),   gens6_(HT_SIZE, 0u),   gens8_(HT_SIZE, 0u) {}
 
     void reset() {
         hist_.clear();
@@ -302,6 +302,7 @@ public:
             std::fill(gens3_.begin(), gens3_.end(), 0u);
             std::fill(gens4_.begin(), gens4_.end(), 0u);
             std::fill(gens6_.begin(), gens6_.end(), 0u);
+            std::fill(gens8_.begin(), gens8_.end(), 0u);
             gen_ = 1u;
         }
     }
@@ -325,9 +326,14 @@ public:
             uint64_t k6 = keyn(&hist_[pos - 5], 6);
             insert(keys6_, vals6_, gens6_, k6, (uint32_t)pos);
         }
+        if (pos >= 7) {
+            uint64_t k8 = keyn(&hist_[pos - 7], 8);
+            insert(keys8_, vals8_, gens8_, k8, (uint32_t)pos);
+        }
     }
     void note_result(int n_acc, int n_prop) {
-        if (n_prop >= 3 && n_acc == 0) cooldown_ = 3;
+        if (n_prop >= 3 && n_acc == 0) cooldown_ = 12;
+        else if (n_prop >= 4 && n_acc <= 1) cooldown_ = 6;
         else if (n_acc >= 2) cooldown_ = 0;
     }
 
@@ -335,6 +341,20 @@ public:
     int try_draft(int32_t anchor, int max_d, int32_t* out, int* out_order = nullptr) {
         if (cooldown_ > 0) { --cooldown_; return 0; }
         size_t sz = hist_.size();
+        // 0. Exact 8-gram match (up to 8 tokens drafted at 0 ms cost — file_edit / code refactoring!)
+        if (sz >= 7) {
+            int32_t tail8[8] = { hist_[sz - 7], hist_[sz - 6], hist_[sz - 5], hist_[sz - 4], hist_[sz - 3], hist_[sz - 2], hist_[sz - 1], anchor };
+            uint32_t mend = 0u;
+            if (lookup(keys8_, vals8_, gens8_, keyn(tail8, 8), mend) && mend >= 7u && mend + 1u < sz) {
+                bool exact = true;
+                for (int j = 0; j < 8; ++j) if (hist_[mend - 7u + (size_t)j] != tail8[j]) { exact = false; break; }
+                if (exact) {
+                    int n = 0, lim = std::min(max_d, 8);
+                    while (n < lim && (size_t)(mend + 1u + n) < sz) { out[n] = hist_[mend + 1u + n]; ++n; }
+                    if (n >= 2) { if (out_order) *out_order = 8; return n; }
+                }
+            }
+        }
         // 1. Exact 6-gram match
         if (sz >= 5) {
             int32_t tail6[6] = { hist_[sz - 5], hist_[sz - 4], hist_[sz - 3], hist_[sz - 2], hist_[sz - 1], anchor };
@@ -416,9 +436,9 @@ private:
     }
 
     std::vector<int32_t>  hist_;
-    std::vector<uint64_t> keys3_, keys4_, keys6_;
-    std::vector<uint32_t> vals3_, vals4_, vals6_;
-    std::vector<uint32_t> gens3_, gens4_, gens6_;
+    std::vector<uint64_t> keys3_, keys4_, keys6_, keys8_;
+    std::vector<uint32_t> vals3_, vals4_, vals6_, vals8_;
+    std::vector<uint32_t> gens3_, gens4_, gens6_, gens8_;
     uint32_t gen_ = 1u;
     int cooldown_ = 0;
 };

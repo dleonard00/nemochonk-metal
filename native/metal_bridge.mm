@@ -46,6 +46,7 @@ static constexpr int MAX_LIBS = 8;
 
 struct MMContext {
     id<MTLDevice> device;
+    id<NSObject> activity;
     id<MTLLibrary> libraries[MAX_LIBS];
     int num_libraries;
     id<MTL4CommandQueue> queues[NUM_BANKS];
@@ -114,7 +115,9 @@ MMContext* mm_init(const char* metallib_path) {
                     @"kernels_nemochonk.metal",
                     @"kernels_prefill.metal",
                     @"kernels_r3.metal",
-                    @"kernels_r4.metal"
+                    @"kernels_r4.metal",
+                    @"kernels_r5.metal",
+                    @"kernels_r6.metal"
                 ];
                 NSMutableArray<NSString*>* activeFiles = [NSMutableArray array];
                 for (NSString* kf in kFiles) {
@@ -216,6 +219,9 @@ MMContext* mm_init(const char* metallib_path) {
 
         MMContext* ctx = new MMContext();
         ctx->device = dev;
+        ctx->activity = [[NSProcessInfo processInfo]
+            beginActivityWithOptions:(NSActivityUserInitiated | NSActivityLatencyCritical | NSActivityIdleSystemSleepDisabled)
+                              reason:@"nemochonk-metal low-latency Metal 4.1 inference"];
         ctx->num_libraries = num_libs;
         for (int i = 0; i < MAX_LIBS; ++i) ctx->libraries[i] = libs[i];
         for (int b = 0; b < NUM_BANKS; ++b) {
@@ -307,6 +313,10 @@ void mm_destroy(MMContext* ctx) {
         ctx->event = nil;
         for (int i = 0; i < MAX_LIBS; ++i) ctx->libraries[i] = nil;
         ctx->num_libraries = 0;
+        if (ctx->activity) {
+            [[NSProcessInfo processInfo] endActivity:ctx->activity];
+            ctx->activity = nil;
+        }
         ctx->device = nil;
         delete ctx;
     }

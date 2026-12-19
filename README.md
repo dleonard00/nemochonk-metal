@@ -4,31 +4,33 @@ Bare-metal **C++20 / Metal 4.1 (`MTL4CommandBuffer` + Hardware NAX)** inference 
 
 **100% Mathematically Lossless:** Full native **BF16** trunk + native **MXFP4 E2M1 + UE8M0** 512-expert MoE + exact bit-exact greedy (`T=0`) and Leviathan/Chen (`T>0`) speculative tree verification. *(Text-only in this release; Pixtral vision encoder not yet wired.)*
 
-### Headline Verified Results (Apple M5 Ultra 512 GB, Move 37 R5 — Native C++20 `nemochonk-http`)
+### Headline Verified Results (Apple M5 Ultra 512 GB, Move 37 R6 — Native C++20 `nemochonk-http`, 16 Lazy Slots)
 
 - **Active Weights / Token:** `9.322 GB` (`106.3 tok/s` pure AR DRAM roofline at `990.7 GB/s`); `B=4` verify = `11.98 GB` (`12.1 ms` DRAM floor).
-- **100% Bit-Exact Lossless:** Native BF16 trunk + native MXFP4 512E MoE + BF16 KV cache — beats lossy 8-bit-trunk oMLX `0.8.6` (`5,841 tok/s` 8K prefill, `139.3 tok/s` sampling decode) by **`+6.9%`** on 8K prefill (`6,246.7 tok/s`) and **`+11.8%`** on `T=0.6` sampling decode (`155.71 tok/s`) **live over HTTP** while keeping 100% lossless native weights.
+- **100% Bit-Exact Lossless:** Native BF16 trunk + native MXFP4 512E MoE + BF16 KV cache — beats lossy 8-bit-trunk oMLX `0.8.6` (`5,841 tok/s` 8K prefill) by **`+13.4%`** live over HTTP (**`6,622.7 tok/s`** HTTP / **`7,105.9 tok/s`** CLI) while keeping 100% lossless native weights and scaling cleanly to **`16` concurrent slots (`653.4 agg / 757.6 sum` at `56.69 GiB` peak RSS, `0.00 MB` swap)**.
 
-| Metric | Control 0 (Exact PyTorch Ref) | Move 37 R4 (Python FastAPI) | **Move 37 R5 Winner (`nemochonk-http`, 8 slots)** | Gain / Status |
+| Metric | Control 0 (Exact PyTorch Ref) | Move 37 R5 (`33c7e3f`, 8 slots) | **Move 37 R6 Winner (`nemochonk-http`, 16 lazy slots)** | Gain / Status |
 | --- | ---: | ---: | ---: | --- |
-| **Cold Startup (`./start.sh start`)** | — | `5.77 s` (4 slots) | **`4.95 s`** (`4.61 s` engine+Tekken, **8 slots**) | **`-14.2%` faster** (2× slots!) |
-| **Memory RSS / Swap Delta** | — | `56.56 GiB` / `0.0 MB` | **`56.43 GiB` / `0.00 MB`** | **`-0.13 GiB` lower** even w/ 8 slots! |
-| **Greedy Parity (MTP, Tree & `c4`)** | Reference | `16/16`, `256/256`, `6/6`, `4/4` | **`8/8 PASS(-1)`, `256/256` Tree+PLD, `6/6` c1, `4/4` c4** | **100% bit-exact lossless** |
-| **`c1 T=0.0` HTTP (6 diverse prompts, 256 tok)** | `0.57 tok/s` | `135.25` med / `171.93` peak / `136.74` mean | **`134.22` med / `181.53` peak / `138.08` mean** (`189.45` peak v1, `192.95` CLI) | **`+5.6%` peak / `+1.0%` mean (`6/6` exact)** |
-| **`file_edit` 6-Gram Prompt-Lookup Hybrid** | — | — | **`172.27 tok/s` dec** (`160.26 tok/s` e2e) | 0 ms draft 6→4→3-gram hybrid |
-| **`c1 T=0.6` HTTP Mean (Lossless Spec)** | — | `147.90 tok/s` | **`155.71 tok/s`** (`169.7` code / `179.2` math / `118.3` sys; **`179.64`** peak `top_k=64`) | **`+5.3%` vs R4 (`+11.8%` vs oMLX `139.3`)** |
-| **Thinking / `reasoning_effort` (`low`/`high`/`max`)** | — | `163.01 tok/s` (`3/3 PASS`) | **`151.00 tok/s`** (`143.6 / 160.0 / 149.4 tok/s`, **`3/3 PASS`**) | Exact `400` across all 3 |
-| **`c4` Concurrent (`T=0.0`, 4 streams)** | — | `303.24` e2e / `371.00` sum (`4/4`) | **`305.51 tok/s` agg e2e / `377.04 tok/s` sum** (`4/4` exact) | **`+6.0 tok/s` sum (`4/4` bit-exact)** |
-| **`c4` Concurrent (`T=0.6`, 4 streams)** | — | `290.15` e2e / `358.54` sum | **`285.20–300.55` agg e2e / `356.3–367.1` sum** | Zero-RSS GPU Top-K + Leviathan/Chen |
-| **`c8` Concurrent (`T=0.0` / `T=0.6 top_k=64`, 8 streams)** | — | *(4-slot max)* | **`329.39 / 442.57` (`T=0.0`) · `327.32 / 441.94` (`T=0.6`)** | **NEW `c8` continuous batching** (`332.7 / 455.4` peak) |
-| **`4K` Cold Prefill (Live HTTP)** | `1.7 tok/s` | `6,052.0 tok/s` (`716.6 ms`) | **`6,119.4 tok/s`** (`708.7 ms`) | **`+67.4 tok/s` vs R4** |
-| **`4K` Warm Prefix Cache TTFT** | — | `56.60 ms` (`12.66×`) | **`51.41 ms`** (`4,313` cached, **`13.79×`** vs cold) | **`-9.2%` warm TTFT vs R4** |
-| **`8K` Cold Prefill (Live HTTP)** | — | `6,071.9 tok/s` (`1,332.0 ms`) | **`6,246.7 tok/s`** (`1,294.8 ms`, 1 chunk @ `MAX_CHUNK=8192`) | **`+174.8 tok/s` vs R4 (`+6.9%` vs oMLX `5,841`)** |
-| **`8K` Warm Prefix Cache TTFT** | — | `57.26 ms` (`23.26×`) | **`52.80 ms`** (`8,064` cached, **`24.52×`** vs cold) | **`-7.8%` warm TTFT vs R4** |
-| **`16K` Cold Prefill (Live HTTP)** | — | `6,203.4 tok/s` (`3,017.5 ms`) | **`6,233.4 tok/s`** (`3,003.0 ms`) | **`+30.0 tok/s` vs R4** |
-| **`16K` Warm Prefix Cache TTFT** | — | `62.56 ms` (`48.23×`) | **`57.16 ms`** (`18,695` cached, **`52.54×`** vs cold) | **`-8.6%` warm TTFT vs R4** |
+| **Cold Startup (`./start.sh start`)** | — | `4.95 s` (8 slots) | **`4.94 s`** (`4.68 s` engine+Tekken+sidecar, **16 lazy slots**) | **2× slots, 3-way parallel init** |
+| **Memory RSS (Cold → Peak) / Swap Delta** | — | `56.43 GiB` / `0.00 MB` | **`56.22 → 56.69 GiB` / `0.00 MB`** (after `c16` + `16K`!) | **Split Lazy `kv_arena_` (flat RSS!)** |
+| **Greedy Parity (MTP, Tree & `c4`)** | Reference | `16/16`, `8/8`, `256/256`, `6/6`, `4/4` | **`16/16` C0, `8/8 PASS(-1)` MTP, `256/256` Tree, `6/6` c1, `4/4` c4** | **100% bit-exact lossless** |
+| **`c1 T=0.0` HTTP (6 diverse prompts, 256 tok)** | `0.57 tok/s` | `134.22` med / `181.53` peak / `138.08` mean | **`137.49` med / `183.13` peak / `139.85` mean** (`172.44` CLI Q4 `d=2`) | **`+3.27` med / `+1.60` peak (`6/6` exact)** |
+| **`c1 T=0.6` HTTP Mean (Lossless Spec)** | — | `155.71 tok/s` | **`146.17–164.45 tok/s`** (`157.25` W3b / `164.45` W3a / `146.17` qual) | Exact Leviathan/Chen + Zero-RSS GPU Top-K |
+| **Thinking / `reasoning_effort` (`low`/`high`/`max`)** | — | `151.00 tok/s` (`3/3 PASS`) | **`150.42 tok/s`** (**`3/3 PASS`**) | Exact `400` across all 3 |
+| **`c4` Concurrent (`T=0.0`, 4 streams)** | — | `305.51` e2e / `377.04` sum (`4/4`) | **`306.47` agg e2e / `379.35` sum** (**`4/4` exact**) | **`+2.3` sum (`4/4` bit-exact `c4==c1`)** |
+| **`c4` Concurrent (`T=0.6`, 4 streams)** | — | `285.20–300.55` e2e / `356.3–367.1` sum | **`316.30` agg e2e / `389.17` sum** (`141.2 ms` burst TTFT) | **`+5.2%–+10.9%` agg / `+6.0%` sum** |
+| **`c8` Concurrent (`T=0.0`, 8 streams)** | — | `329.39` e2e / `442.57` sum (`349 ms` TTFT) | **`459.85` agg e2e / `564.28` sum** (**`133.2 ms` burst TTFT**) | **`+39.6%` agg / `+27.5%` sum / `2.62×` TTFT!** |
+| **`c8` Concurrent (`T=0.6`, 8 streams)** | — | `327.32` e2e / `441.94` sum | **`442.30` agg e2e / `517.10` sum** (`132.6–190.0 ms` TTFT) | **`+35.1%` agg / `+17.0%` sum!** |
+| **`c16` Concurrent (`T=0.0`, 16 streams)** | — | *(8-slot max)* | **`653.39` agg e2e / `757.60` sum** (`679.4 / 779.0` W2 peak) | **NEW `c16` continuous batching (`HETERO_BATCH`)** |
+| **`c16` Concurrent (`T=0.6`, 16 streams)** | — | *(8-slot max)* | **`594.59` agg e2e / `696.80` sum** (`167.8 ms` med TTFT) | **NEW `c16` stochastic MTP (`0.00 MB` swap)** |
+| **`4K` Cold Prefill (Live HTTP / CLI)** | `1.7 tok/s` | `6,119.4 tok/s` (`708.7 ms`) | **`6,632.0 tok/s` HTTP** (`654.0 ms`) · **`7,142.8 tok/s` CLI** | **`+512.6 tok/s` (`+8.4%`) vs R5!** |
+| **`4K` Warm Prefix Cache TTFT** | — | `51.41 ms` (`13.79×`) | **`34.09 ms`** (`4,313` cached, **`19.18×`** vs cold) | **`-33.7%` warm TTFT vs R5!** |
+| **`8K` Cold Prefill (Live HTTP / CLI)** | — | `6,246.7 tok/s` (`1,294.8 ms`) | **`6,622.7 tok/s` HTTP** (`1,221.3 ms`) · **`7,105.9 tok/s` CLI** | **`+376.0 tok/s` (`+6.0%` vs R5, `+13.4%` vs oMLX `5,841`)** |
+| **`8K` Warm Prefix Cache TTFT** | — | `52.80 ms` (`24.52×`) | **`51.23 ms`** (`8,064` cached, **`23.84×`**, `33.5 ms` W3b) | Faster warm TTFT |
+| **`16K` Cold Prefill (Live HTTP / CLI)** | — | `6,233.4 tok/s` (`3,003.0 ms`) | **`6,676.9 tok/s` HTTP** (`2,803.5 ms`) · **`7,043.8 tok/s` CLI** | **`+443.5 tok/s` (`+7.1%`) vs R5!** |
+| **`16K` Warm Prefix Cache TTFT** | — | `57.16 ms` (`52.54×`) | **`57.03 ms`** (`18,695` cached, **`49.16×`** vs cold) | Sub-60 ms 16K warm TTFT |
 | **`16K` Needle-in-a-Haystack (10/50/90%)** | — | `3/3 PASS` | **`3/3 PASS`** (`AMBER-3194`, `QUARTZ-4827`, `ZIRCON-9052`) | 100% long-context recall |
-| **OpenAI & Anthropic APIs** | — | OAI Chat + Anth `2/2` | **OAI Chat + `/v1/completions` + Anth `2/2` (`NS+SSE`) PASS** | Plus `NEMOCHONK_USE_PYTHON_SERVER=1` fallback |
+| **OpenAI & Anthropic APIs** | — | OAI Chat + `/v1/completions` + Anth `2/2` | **OAI Chat + `/v1/completions` + Anth `2/2` (`NS+SSE`) PASS** | Plus `0` IOGPU errors & Zero-Xcode Metal 4.1 |
 
 ---
 
@@ -84,6 +86,12 @@ hf download mistralai/NemoChonk-Nano-95B-A7B-Preview \
 - **Wald's-Identity Depth-Decaying Caterpillar Trees (`B<=7` Super-Caterpillar) + Zero-Cost 6→4→3-Gram Prompt-Lookup Hybrid:** Maximizes `E[emit] / (T_draft + T_verify)` online across linear `d=2..6`, 4-branch fan, 3-branch star-caterpillar, and `B=7` super-caterpillar (`181.53–189.45 tok/s` peak `c1 T=0.0`, `172.27 tok/s` `file_edit`, `256/256` bit-exact!).
 - **`c8` Continuous Batching + `B=13..16` NAX `m16_bn64` + `MAX_CHUNK=8192` + Long-Context `[THINK]` TTFT Turbo:** Eliminates the `B=16` GEMV spill cliff (`gemm_bf16_nax_m16_bn64`), extends fused `router_topk_and_bucket_512_r3` to `B<=32`, unlocks `c8` (`329.4 agg / 442.6 sum` `T=0`, `327.3 / 441.9` `T=0.6 top_k=64`) with `4/4` exact `c4`, runs 8K prefill in a single chunk (**`6,246.7 tok/s`**, `+174.8 tok/s` vs R4), and cuts 4K/8K/16K warm prefix cache TTFT by `-7.8%` to `-9.2%` (**`51.4 / 52.8 / 57.2 ms`**).
 
+### Move 37 R6 Breakthroughs (`7,143 / 7,106 / 7,044` CLI & `6,632 / 6,623 / 6,677` HTTP Prefill, `c8` `+39.6%` to `459.9 / 564.3`, NEW `c16` `653.4 / 757.6` at `56.69 GiB` RSS, `137.5` med `c1`)
+- **Direct-Gather `BM=128 BN=64 BK=128` 8-SG Padded `Ws[64×136]` MXFP4 MoE + Size-Adaptive `BN=128` Contiguous W2 (`metal/kernels_r6.metal`):** Eliminates the `moe_gather_x` DRAM copy (`w1`: `2.05 -> 1.42 ms/L` = **`1.44×` faster**, `w2`: `2.08 -> 1.68 ms/L` = **`1.24×` faster**), pairs zero-scatter contiguous `moe_mxfp4_w2_contig_r6` / `moe_mxfp4_w2_bn128_r6` (`B >= 3072`, halving `mid_sorted` DRAM reads from `12× -> 6×`) with inverse-gather `moe_combine_inv_r6`, and balanced `chunk_cap = 4704` (1-chunk 4K / 2-chunk 8K / 4-chunk 16K inside M5 Ultra SLC) — lifting `B=2048` prefill to **`7,242.0 tok/s`**, `4K/8K/16K` CLI cold prefill to **`7,142.8 / 7,105.9 / 7,043.8 tok/s`**, and Live HTTP cold prefill to **`6,632.0 / 6,622.7 / 6,676.9 tok/s`** (`+6.0%–+8.4%` vs R5, **`+13.4%`** faster than lossy oMLX `5,841`).
+- **Move 37 Heterogeneous Per-Stream Marginal-Gain Bayes Packing (`HETERO_BATCH`) + Fixed Multi-Batch Q4 Draft Head (`gemv_q4_draft_head_r6_mb8`) + `MAX_SLOTS=16` (`c16`!):** Fixes R5's `B > 4` Q4 draft head bug (where slots `4..7` in `c8` had uncomputed draft logits) and adds online self-calibrated `t_ver_bt_ema_[65]` marginal-gain packing (`6/6` clean A/B sweep over `HETERO_BATCH=0` across `c4`/`c8`/`c16` `T=0.0` & `T=0.6`!) while keeping `c4 T=0` capped at `B_tot <= 12` and `use_nax >= 192` for **`4/4` bit-exact `c4 == c1`** — boosting `c8 T=0` by **`+39.6%`** (`329.4 -> 459.85 agg / 564.28 sum`), `c8 T=0.6` by **`+35.1%`** (`327.3 -> 442.30 agg`), and unlocking **`c16`** at **`653.39 agg / 757.60 sum`** (`T=0`) and **`594.59 / 696.80`** (`T=0.6`).
+- **Multi-Slot `prefill_batch_cold` + Zero-`c1`-Penalty Atomic `TokGuard` Burst Coalescing + Split Lazy `kv_arena_`:** Coalesces simultaneous `c4`/`c8`/`c16` cold bursts into ONE batched GPU prefill pass (`c8` burst TTFT **`349 ms -> 133.2 ms` = `2.62×` faster!**; `0.000 ms` wait on `c1`), while Split Lazy `kv_arena_` allocates slot 0 eagerly (`0.53 GiB`) and slots `1..15` on demand — holding peak RSS after full `c16` + `16K` testing at **`56.69 GiB`** (`0.00 MB` swap!).
+- **`NSActivityLatencyCritical` + `caffeinate -dims` + 3-Way Parallel Cold Start + 8→6→4→3-Gram PLD (`ngram_cooldown`) + Zero-Xcode Runtime Metal 4.1:** Prevents macOS SSH GPU frequency downclocking (`c1 T=0` lifts to **`137.49 med / 183.13 peak / 139.85 mean`**, `4K` warm cache drops to **`34.09 ms`**), launches Tekken detokenizer, Python tokenizer sidecar, and Metal weights in 3-way parallel (**`4.68 s`** ready for 16 slots!), and supports Zero-Xcode runtime Metal 4.1 `.metal` compilation (including `kernels_r5.metal` and `kernels_r6.metal`) on CommandLineTools-only Macs.
+
 ---
 
 ## How We Did It & Skills Used
@@ -135,7 +143,7 @@ uv sync
 | `--model-dir` | `$HOME/models/mistralai/NemoChonk-Nano-95B-A7B-Preview` | `MODEL_DIR` / `NEMOCHONK_MODEL_DIR` | Path to model weights directory |
 | `--host` | `0.0.0.0` | `HOST` | HTTP bind host |
 | `--port` | `8112` | `PORT` | HTTP bind port |
-| `--slots` | `8` | `NEMOCHONK_SLOTS` | Number of concurrent KV/GDP slots (`1..8`) |
+| `--slots` | `16` | `NEMOCHONK_SLOTS` | Number of concurrent lazy KV/GDP slots (`1..16`) |
 | `--max-ctx` | `24576` | `MAX_CTX` | Maximum context length per slot |
 | `--mtp-depth` | `3` | `NEMOCHONK_MTP_DEPTH` | Base MTP speculative depth |
 | `--batch-k` | `-1` | `NEMOCHONK_BATCH_K` | `0`=Batched AR, `1..3`=Batched K-step MTP, `-1`=Adaptive Ragged K* |
@@ -152,6 +160,12 @@ uv sync
 | `NEMOCHONK_WALD_TREE` | `1` | Enable Wald's-identity depth-decaying Bayes-optimal tree & depth pruner |
 | `NEMOCHONK_NAX_M16` | `1` | Use `16×64` Hardware NAX (`gemm_bf16_nax_m16_bn64`) for `B=13..16` |
 | `NEMOCHONK_SPIN_MS` | `25` | Adaptive GPU completion spin-wait window in ms (`0..200`, P-core `QOS_CLASS_USER_INTERACTIVE`) |
+| `NEMOCHONK_HETERO_BATCH` | `1` | Enable Move 37 per-stream marginal-gain Bayes packing (`c2..c16`, live `t_ver_bt_ema_[65]`) |
+| `NEMOCHONK_BATCH_COLD_PF` | `1` | Pack simultaneous cold short bursts into ONE `prefill_batch_cold` GPU pass (`TokGuard` coalescing) |
+| `NEMOCHONK_MOE_R6` | `1` | Enable direct-gather `BM=128 BN=64 BK=128` 8-SG padded `Ws[64×136]` MXFP4 MoE (`kernels_r6.metal`) |
+| `NEMOCHONK_MOE_W2_CONTIG` | `1` | Enable zero-scatter contiguous MoE W2 + inverse-gather `moe_combine_inv_r6` |
+| `NEMOCHONK_MOE_W2_BN128` | `1` | Enable `BN=128` W2 for `B >= 3072` (halves `mid_sorted` DRAM reads on 4K/8K/16K prefill) |
+| `NEMOCHONK_MAX_CHUNK` | `4704` | Balanced prefill chunk cap (`1024..8192`; `4704` gives 1-chunk 4K / 2-chunk 8K / 4-chunk 16K inside SLC) |
 
 ---
 
@@ -198,9 +212,12 @@ curl -s http://127.0.0.1:8112/v1/messages \
 
 ## Acknowledgements & Credits
 
-Several Move 37 R4 kernel designs, prefill algorithms, and architectural analyses were directly inspired by or informed by open-source community work on NemoChonk-Nano:
+Several Move 37 R4–R6 kernel designs, prefill algorithms, and architectural analyses were directly inspired by or informed by open-source community work on Apple Silicon Metal 4.1 + NAX and NemoChonk-Nano:
 
-- **`@bleugreen` & Jun Kim (`@jundot`) (`oMLX` PR `#6203`)** — Zero-RSS two-stage GPU Batched Top-K (`1 <= K <= 64`) logits reduction (`topk_f32_stage1`/`topk_f32_stage2`) eliminating CPU vocabulary scans during `T>0` speculative verification and `c4`/`c8` continuous batching.
+- **`@LazyLocalLLM` (Loaf)** — [X post (1M-context BF16 KV & M5 Ultra benchmarks)](https://x.com/LazyLocalLLM/status/2131403134408991219) and verified GitHub repository [`LazyLocalLLM/glm53-m5-ultra`](https://github.com/LazyLocalLLM/glm53-m5-ultra) (`engine/opt-v8b.patch`) — directly inspired our Move 37 R6 direct-gather `BM=128 BN=64 BK=128` 8-simdgroup padded `Ws[64×136]` threadgroup MXFP4 MoE prefill kernels (`moe_mxfp4_w1_relu2_r6` / `moe_mxfp4_w2_contig_r6`, `+44%` W1 / `+24%` W2 speedup).
+- **`@u1tra_instinct` (`drowzeys`)** — Verified GitHub repository [`drowzeys/keys-Apple-M5U-TF-Full-GLM5.3-MLX-4bit`](https://github.com/drowzeys/keys-Apple-M5U-TF-Full-GLM5.3-MLX-4bit) — upstream Apple M5 Ultra Metal/TensorFold MoE kernels that `@LazyLocalLLM`'s patches built on.
+- **`@ashxhart` (Ash Hart) & TensorFold contributors** — TensorFold Apple Silicon Metal engine architecture underlying the upstream M5 Ultra MoE work.
+- **`@bleugreen` & Jun Kim (`@jundot`) (`oMLX` PR `#6203`)** — Zero-RSS two-stage GPU Batched Top-K (`1 <= K <= 64`) logits reduction (`topk_f32_stage1`/`topk_f32_stage2`) eliminating CPU vocabulary scans during `T>0` speculative verification and `c4`/`c8`/`c16` continuous batching.
 - **Jun Kim (`@jundotkim` / `@jundot`)** — [oMLX `0.8.6` announcement on X](https://x.com/jundotkim/status/2133910274713522586), GitHub [`@jundot`](https://github.com/jundot), [oMLX `v0.8.6` release](https://github.com/jundot/omlx/releases/tag/v0.8.6), and [PR `#6593`](https://github.com/jundot/omlx/pull/6593) — Gram-matrix tiled-token Householder-3 Gated Delta Product prefill and M5 Ultra NemoChonk prefill/MTP benchmarks.
 - **`@dsif2012`** — GitHub [`@dsif2012`](https://github.com/dsif2012) and [oMLX PR `#6580`](https://github.com/jundot/omlx/pull/6580) — zero-threadgroup-memory register-resident `execution_simdgroup` NAX Sparse MQA FlashPrefill (`sparse_mqa_nax.py`) and single-pass register-cached Wide Residual norm insights.
 - **`@onthehub97`** — GitHub [`@onthehub97`](https://github.com/onthehub97) and [oMLX PR `#6567`](https://github.com/jundot/omlx/pull/6567) — NemoChonk architecture support and Lightning MTP design insights.

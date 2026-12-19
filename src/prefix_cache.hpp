@@ -75,6 +75,15 @@ public:
     }
 
     // Find longest exact prefix strictly shorter than prompt_len and GPU-DMA restore it!
+    bool has_hit(const int32_t* toks, size_t len) const {
+        if (!ctx_ || len < 32u) return false;
+        for (const auto& e : entries_) {
+            size_t n = e.tokens.size();
+            if (n > 0u && n < len && std::memcmp(e.tokens.data(), toks, n * sizeof(int32_t)) == 0) return true;
+        }
+        return false;
+    }
+
     uint32_t restore_longest(const std::vector<int32_t>& prompt, KVCacheSlot& dst) {
         if (!ctx_) return 0u;
         auto best_it = entries_.end();
