@@ -42,7 +42,7 @@ static constexpr size_t CONST_RING_SIZE = 16 * 1024 * 1024; // 16 MiB total (4 M
 static constexpr int CMD_RING = 4; // Rotating (allocator, cmdbuf, const_slice) slots prevent Metal 4 async races
 static constexpr size_t CONST_SLOT_SIZE = CONST_RING_SIZE / CMD_RING;
 static constexpr int NUM_BANKS = 3;
-static constexpr int MAX_LIBS = 8;
+static constexpr int MAX_LIBS = 16;
 
 struct MMContext {
     id<MTLDevice> device;
@@ -74,22 +74,55 @@ struct MMContext {
 
 extern "C" {
 
-MMContext* mm_init(const char* metallib_path) {
+int mm_load_libraries(MMContext* ctx, const char* metallib_path) {
+    if (!ctx || !ctx->device) return -1;
     @autoreleasepool {
-        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
-        if (!dev) {
-            fprintf(stderr, "[metal] MTLCreateSystemDefaultDevice() failed\n");
-            return nullptr;
-        }
-
+        id<MTLDevice> dev = ctx->device;
         NSError* err = nil;
         id<MTLLibrary> libs[MAX_LIBS] = {nil};
         int num_libs = 0;
         if (metallib_path && metallib_path[0] != '\0') {
             NSString* pathStr = [NSString stringWithUTF8String:metallib_path];
             BOOL isDir = NO;
-            BOOL exists = [[NSFileManager defaultManager] fileExistsAtPath:pathStr isDirectory:&isDir];
+            NSFileManager* fm = [NSFileManager defaultManager];
+            BOOL exists = [fm fileExistsAtPath:pathStr isDirectory:&isDir];
+            NSString* metalDir = isDir ? pathStr : [[pathStr stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"../metal"];
+            if (![fm fileExistsAtPath:[metalDir stringByAppendingPathComponent:@"common.metal"]]) {
+                metalDir = [[pathStr stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"metal"];
+            }
+            if (![fm fileExistsAtPath:[metalDir stringByAppendingPathComponent:@"common.metal"]]) {
+                metalDir = @"metal";
+            }
+            NSArray<NSString*>* kFiles = @[
+                @"kernels_nemochonk.metal",
+                @"kernels_prefill.metal",
+                @"kernels_r3.metal",
+                @"kernels_r4.metal",
+                @"kernels_r5.metal",
+                @"kernels_r6.metal",
+                @"kernels_r7.metal",
+                @"kernels_r8.metal"
+            ];
+            BOOL metallibFresh = NO;
             if (exists && !isDir && [pathStr hasSuffix:@".metallib"]) {
+                metallibFresh = YES;
+                NSDate* libDate = [[fm attributesOfItemAtPath:pathStr error:nil] fileModificationDate];
+                if (libDate) {
+                    NSMutableArray<NSString*>* checkFiles = [NSMutableArray arrayWithObject:@"common.metal"];
+                    [checkFiles addObjectsFromArray:kFiles];
+                    for (NSString* cf in checkFiles) {
+                        NSString* fp = [metalDir stringByAppendingPathComponent:cf];
+                        if ([fm fileExistsAtPath:fp]) {
+                            NSDate* srcDate = [[fm attributesOfItemAtPath:fp error:nil] fileModificationDate];
+                            if (srcDate && [srcDate compare:libDate] == NSOrderedDescending) {
+                                metallibFresh = NO;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if (metallibFresh) {
                 NSURL* url = [NSURL fileURLWithPath:pathStr];
                 id<MTLLibrary> lib = [dev newLibraryWithURL:url error:&err];
                 if (lib) {
@@ -97,40 +130,24 @@ MMContext* mm_init(const char* metallib_path) {
                 }
             }
             if (num_libs == 0) {
-                NSString* metalDir = isDir ? pathStr : [[pathStr stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"../metal"];
-                if (![[NSFileManager defaultManager] fileExistsAtPath:[metalDir stringByAppendingPathComponent:@"common.metal"]]) {
-                    metalDir = [[pathStr stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"metal"];
-                }
-                if (![[NSFileManager defaultManager] fileExistsAtPath:[metalDir stringByAppendingPathComponent:@"common.metal"]]) {
-                    metalDir = @"metal";
-                }
                 NSString* cSrc = [NSString stringWithContentsOfFile:[metalDir stringByAppendingPathComponent:@"common.metal"]
                                                            encoding:NSUTF8StringEncoding error:&err];
                 if (!cSrc) {
                     fprintf(stderr, "[metal] Failed to read common.metal from %s: %s\n",
                             metalDir.UTF8String, err ? err.localizedDescription.UTF8String : "unknown");
-                    return nullptr;
+                    return -1;
                 }
-                NSArray<NSString*>* kFiles = @[
-                    @"kernels_nemochonk.metal",
-                    @"kernels_prefill.metal",
-                    @"kernels_r3.metal",
-                    @"kernels_r4.metal",
-                    @"kernels_r5.metal",
-                    @"kernels_r6.metal",
-                    @"kernels_r7.metal"
-                ];
                 NSMutableArray<NSString*>* activeFiles = [NSMutableArray array];
                 for (NSString* kf in kFiles) {
                     NSString* p = [metalDir stringByAppendingPathComponent:kf];
-                    if ([[NSFileManager defaultManager] fileExistsAtPath:p]) {
+                    if ([fm fileExistsAtPath:p]) {
                         [activeFiles addObject:p];
                     }
                 }
                 NSUInteger nf = activeFiles.count;
                 if (nf == 0 || nf > (NSUInteger)MAX_LIBS) {
                     fprintf(stderr, "[metal] No kernel .metal files found in %s\n", metalDir.UTF8String);
-                    return nullptr;
+                    return -1;
                 }
                 std::vector<id<MTLLibrary>> compiled(nf, nil);
                 std::vector<NSError*> comp_errs(nf, nil);
@@ -156,12 +173,26 @@ MMContext* mm_init(const char* metallib_path) {
                         fprintf(stderr, "[metal] Failed to compile Metal 4.1 source %s: %s\n",
                                 activeFiles[i].UTF8String,
                                 comp_errs[i] ? comp_errs[i].localizedDescription.UTF8String : "unknown");
-                        return nullptr;
+                        return -1;
                     }
                     libs[num_libs++] = compiled[i];
                 }
             }
         }
+        ctx->num_libraries = num_libs;
+        for (int i = 0; i < MAX_LIBS; ++i) ctx->libraries[i] = libs[i];
+        return (num_libs > 0) ? 0 : -1;
+    }
+}
+
+MMContext* mm_init_device(void) {
+    @autoreleasepool {
+        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+        if (!dev) {
+            fprintf(stderr, "[metal] MTLCreateSystemDefaultDevice() failed\n");
+            return nullptr;
+        }
+        NSError* err = nil;
 
         MTLResidencySetDescriptor* rdesc = [[MTLResidencySetDescriptor alloc] init];
         rdesc.label = @"ergo-metal-shared-res";
@@ -223,8 +254,8 @@ MMContext* mm_init(const char* metallib_path) {
         ctx->activity = [[NSProcessInfo processInfo]
             beginActivityWithOptions:(NSActivityUserInitiated | NSActivityLatencyCritical | NSActivityIdleSystemSleepDisabled)
                               reason:@"nemochonk-metal low-latency Metal 4.1 inference"];
-        ctx->num_libraries = num_libs;
-        for (int i = 0; i < MAX_LIBS; ++i) ctx->libraries[i] = libs[i];
+        ctx->num_libraries = 0;
+        for (int i = 0; i < MAX_LIBS; ++i) ctx->libraries[i] = nil;
         for (int b = 0; b < NUM_BANKS; ++b) {
             ctx->queues[b] = queues[b];
             ctx->bank_res[b] = bank_res[b];
@@ -258,6 +289,18 @@ MMContext* mm_init(const char* metallib_path) {
         mm_residency_commit(ctx);
         return ctx;
     }
+}
+
+MMContext* mm_init(const char* metallib_path) {
+    MMContext* ctx = mm_init_device();
+    if (!ctx) return nullptr;
+    if (metallib_path && metallib_path[0] != '\0') {
+        if (mm_load_libraries(ctx, metallib_path) != 0) {
+            mm_destroy(ctx);
+            return nullptr;
+        }
+    }
+    return ctx;
 }
 
 void mm_residency_release(MMContext* ctx) {
@@ -548,6 +591,23 @@ MMPipeline* mm_pipeline_create(MMContext* ctx, const char* fn_name) {
         out->simd_width = (uint32_t)pso.threadExecutionWidth;
         return out;
     }
+}
+
+int mm_pipelines_create_parallel(MMContext* ctx, const char* const* fn_names, MMPipeline** out_pipes, uint32_t count) {
+    if (!ctx || !fn_names || !out_pipes || count == 0) return -1;
+    // 4-thread parallel PSO compilation (keeps Metal compiler memory & CPU contention low while overlapping with weights!)
+    const uint32_t n_workers = (count < 4u) ? count : 4u;
+    __block int failed = 0;
+    dispatch_apply(n_workers, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t wid) {
+        @autoreleasepool {
+            for (uint32_t i = (uint32_t)wid; i < count; i += n_workers) {
+                MMPipeline* p = mm_pipeline_create(ctx, fn_names[i]);
+                out_pipes[i] = p;
+                if (!p) __sync_fetch_and_or(&failed, 1);
+            }
+        }
+    });
+    return failed ? -1 : 0;
 }
 
 void mm_pipeline_destroy(MMPipeline* pipe) {

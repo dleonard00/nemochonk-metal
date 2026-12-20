@@ -283,34 +283,52 @@ inline int32_t sample_residual(const SparseDist& p, const SparseDist& q, XorShif
     return p.ids.back();
 }
 
-// Zero-Cost Hierarchical 6-Gram -> 4-Gram -> 3-Gram Flat-Hash Prompt Lookup Hybrid
-// O(1) generation reset, 0 heap allocs on 16K prefill, smart miss-cooldown so prose pays 0 penalty!
+// Move 37 R8 Edit-Boundary >=10-Gram Cooldown-Bypass Escalating (K=15->31->63) Prompt Lookup Hybrid
+// Dedicated prompt-only 8-gram index (never polluted by generated tokens!) + escalating draft length + O(1) gen reset!
 class PromptLookupDrafter {
 public:
     static constexpr uint32_t HT_SIZE = 65536u;
     static constexpr uint32_t HT_MASK = HT_SIZE - 1u;
 
     PromptLookupDrafter()
-        : keys3_(HT_SIZE, 0ull), keys4_(HT_SIZE, 0ull), keys6_(HT_SIZE, 0ull), keys8_(HT_SIZE, 0ull),
-          vals3_(HT_SIZE, 0u),   vals4_(HT_SIZE, 0u),   vals6_(HT_SIZE, 0u),   vals8_(HT_SIZE, 0u),
-          gens3_(HT_SIZE, 0u),   gens4_(HT_SIZE, 0u),   gens6_(HT_SIZE, 0u),   gens8_(HT_SIZE, 0u) {}
+        : keys3_(HT_SIZE, 0ull), keys4_(HT_SIZE, 0ull), keys6_(HT_SIZE, 0ull), keys8_(HT_SIZE, 0ull), pkeys6_(HT_SIZE, 0ull), pkeys8_(HT_SIZE, 0ull),
+          vals3_(HT_SIZE, 0u),   vals4_(HT_SIZE, 0u),   vals6_(HT_SIZE, 0u),   vals8_(HT_SIZE, 0u),   pvals6_(HT_SIZE, 0u),   pvals8_(HT_SIZE, 0u),
+          gens3_(HT_SIZE, 0u),   gens4_(HT_SIZE, 0u),   gens6_(HT_SIZE, 0u),   gens8_(HT_SIZE, 0u),   pgens6_(HT_SIZE, 0u),   pgens8_(HT_SIZE, 0u) {}
 
     void reset() {
         hist_.clear();
+        prompt_len_ = 0;
         cooldown_ = 0;
+        streak_ = 0;
         if (++gen_ == 0u) {
             std::fill(gens3_.begin(), gens3_.end(), 0u);
             std::fill(gens4_.begin(), gens4_.end(), 0u);
             std::fill(gens6_.begin(), gens6_.end(), 0u);
             std::fill(gens8_.begin(), gens8_.end(), 0u);
+            std::fill(pgens6_.begin(), pgens6_.end(), 0u);
+            std::fill(pgens8_.begin(), pgens8_.end(), 0u);
             gen_ = 1u;
         }
     }
     void ingest(const int32_t* ids, size_t n) {
         reset();
         prompt_len_ = n;
-        hist_.reserve(n + 256);
-        for (size_t i = 0; i < n; ++i) push(ids[i]);
+        hist_.reserve(n + 512);
+        for (size_t i = 0; i < n; ++i) {
+            hist_.push_back(ids[i]);
+            if (i >= 2) insert(keys3_, vals3_, gens3_, key3(ids[i - 2], ids[i - 1], ids[i]), (uint32_t)i);
+            if (i >= 3) insert(keys4_, vals4_, gens4_, keyn(ids + i - 3, 4), (uint32_t)i);
+            if (i >= 5) {
+                uint64_t k6 = keyn(ids + i - 5, 6);
+                insert(keys6_,  vals6_,  gens6_,  k6, (uint32_t)i);
+                insert(pkeys6_, pvals6_, pgens6_, k6, (uint32_t)i);
+            }
+            if (i >= 7) {
+                uint64_t k8 = keyn(ids + i - 7, 8);
+                insert(keys8_,  vals8_,  gens8_,  k8, (uint32_t)i);
+                insert(pkeys8_, pvals8_, pgens8_, k8, (uint32_t)i);
+            }
+        }
     }
     size_t prompt_len() const { return prompt_len_; }
     void push(int32_t tok) {
@@ -334,30 +352,91 @@ public:
         }
     }
     void note_result(int n_acc, int n_prop) {
-        if (n_prop >= 3 && n_acc == 0) cooldown_ = 12;
-        else if (n_prop >= 4 && n_acc <= 1) cooldown_ = 6;
-        else if (n_acc >= 2) cooldown_ = 0;
+        if (n_prop >= 3 && n_acc == 0) {
+            cooldown_ = 10;
+            streak_ = 0;
+        } else if (n_prop >= 4 && n_acc <= 1) {
+            cooldown_ = 5;
+            streak_ = 0;
+        } else if (n_acc >= 4 && n_acc * 4 >= n_prop * 3) {
+            cooldown_ = 0;
+            streak_ = std::min(streak_ + 1, 3);
+        } else if (n_acc >= 2) {
+            cooldown_ = 0;
+            if (n_acc * 2 < n_prop) streak_ = std::max(0, streak_ - 1);
+        }
     }
 
-    // Try 6-gram -> 4-gram -> 3-gram exact match (up to 6 tokens drafted at 0 ms cost!)
+    // Try Prompt-Only >=8/>=10-gram (cooldown-bypass + escalating 15->31->63!) -> 8-gram -> 6-gram -> 4-gram -> 3-gram!
     int try_draft(int32_t anchor, int max_d, int32_t* out, int* out_order = nullptr) {
-        if (cooldown_ > 0) { --cooldown_; return 0; }
         size_t sz = hist_.size();
-        // 0. Exact 8-gram match (up to 8 tokens drafted at 0 ms cost — file_edit / code refactoring!)
+        // 0. Prompt-Only 8/10-gram match (NEVER polluted by generated tokens; >=10-gram bypasses cooldown!)
+        if (sz >= 7 && prompt_len_ >= 8u) {
+            int32_t tail8[8] = { hist_[sz - 7], hist_[sz - 6], hist_[sz - 5], hist_[sz - 4],
+                                 hist_[sz - 3], hist_[sz - 2], hist_[sz - 1], anchor };
+            uint32_t mend = 0u;
+            if (lookup(pkeys8_, pvals8_, pgens8_, keyn(tail8, 8), mend) && mend >= 7u && (size_t)(mend + 1u) < prompt_len_) {
+                bool exact = true;
+                for (int j = 0; j < 8; ++j) if (hist_[mend - 7u + (size_t)j] != tail8[j]) { exact = false; break; }
+                if (exact) {
+                    // Check backward extension to detect >=10-gram edit-boundary re-sync!
+                    int match_len = 8;
+                    while (match_len < 16 && (size_t)match_len <= mend && (size_t)match_len <= sz) {
+                        if (hist_[mend - (size_t)match_len] == hist_[sz - (size_t)match_len]) ++match_len;
+                        else break;
+                    }
+                    if (cooldown_ == 0 || match_len >= 8) {
+                        if (match_len >= 8) cooldown_ = 0;
+                        int esc_cap = (prompt_len_ >= 128u)
+                            ? ((streak_ >= 2) ? 63 : ((streak_ == 1) ? 31 : 15))
+                            : 8;
+                        if (prompt_len_ >= 128u && match_len >= 10 && esc_cap < 31) esc_cap = 31;
+                        int lim = std::min(max_d, esc_cap);
+                        int n = 0;
+                        while (n < lim && (size_t)(mend + 1u + n) < prompt_len_) {
+                            out[n] = hist_[mend + 1u + n];
+                            ++n;
+                        }
+                        if (n >= 2) {
+                            if (out_order) *out_order = match_len;
+                            return n;
+                        }
+                    }
+                }
+            }
+        }
+        // 0b. Prompt-Only 6-gram match right after an edit boundary -> immediately draft up to 15!
+        if (sz >= 5 && prompt_len_ >= 6u && cooldown_ == 0) {
+            int32_t tail6[6] = { hist_[sz - 5], hist_[sz - 4], hist_[sz - 3], hist_[sz - 2], hist_[sz - 1], anchor };
+            uint32_t mend = 0u;
+            if (lookup(pkeys6_, pvals6_, pgens6_, keyn(tail6, 6), mend) && mend >= 5u && (size_t)(mend + 1u) < prompt_len_) {
+                bool exact = true;
+                for (int j = 0; j < 6; ++j) if (hist_[mend - 5u + (size_t)j] != tail6[j]) { exact = false; break; }
+                if (exact) {
+                    int lim = std::min(max_d, (prompt_len_ >= 128u) ? ((streak_ >= 1) ? 31 : 15) : 8);
+                    int n = 0;
+                    while (n < lim && (size_t)(mend + 1u + n) < prompt_len_) { out[n] = hist_[mend + 1u + n]; ++n; }
+                    if (n >= 2) { if (out_order) *out_order = 6; return n; }
+                }
+            }
+        }
+        if (cooldown_ > 0) { --cooldown_; return 0; }
+        // 1. Exact 8-gram match across full history (up to 15 tokens)
         if (sz >= 7) {
-            int32_t tail8[8] = { hist_[sz - 7], hist_[sz - 6], hist_[sz - 5], hist_[sz - 4], hist_[sz - 3], hist_[sz - 2], hist_[sz - 1], anchor };
+            int32_t tail8[8] = { hist_[sz - 7], hist_[sz - 6], hist_[sz - 5], hist_[sz - 4],
+                                 hist_[sz - 3], hist_[sz - 2], hist_[sz - 1], anchor };
             uint32_t mend = 0u;
             if (lookup(keys8_, vals8_, gens8_, keyn(tail8, 8), mend) && mend >= 7u && mend + 1u < sz) {
                 bool exact = true;
                 for (int j = 0; j < 8; ++j) if (hist_[mend - 7u + (size_t)j] != tail8[j]) { exact = false; break; }
                 if (exact) {
-                    int n = 0, lim = std::min(max_d, 8);
+                    int n = 0, lim = std::min(max_d, (prompt_len_ >= 128u && streak_ >= 1) ? 15 : 8);
                     while (n < lim && (size_t)(mend + 1u + n) < sz) { out[n] = hist_[mend + 1u + n]; ++n; }
                     if (n >= 2) { if (out_order) *out_order = 8; return n; }
                 }
             }
         }
-        // 1. Exact 6-gram match
+        // 2. Exact 6-gram match
         if (sz >= 5) {
             int32_t tail6[6] = { hist_[sz - 5], hist_[sz - 4], hist_[sz - 3], hist_[sz - 2], hist_[sz - 1], anchor };
             uint32_t mend = 0u;
@@ -365,13 +444,13 @@ public:
                 bool exact = true;
                 for (int j = 0; j < 6; ++j) if (hist_[mend - 5u + (size_t)j] != tail6[j]) { exact = false; break; }
                 if (exact) {
-                    int n = 0, lim = std::min(max_d, 6);
+                    int n = 0, lim = std::min(max_d, 8);
                     while (n < lim && (size_t)(mend + 1u + n) < sz) { out[n] = hist_[mend + 1u + n]; ++n; }
                     if (n >= 2) { if (out_order) *out_order = 6; return n; }
                 }
             }
         }
-        // 2. Exact 4-gram match
+        // 3. Exact 4-gram match
         if (sz >= 3) {
             int32_t tail4[4] = { hist_[sz - 3], hist_[sz - 2], hist_[sz - 1], anchor };
             uint32_t mend = 0u;
@@ -385,7 +464,7 @@ public:
                 }
             }
         }
-        // 3. Fallback to exact 3-gram match
+        // 4. Fallback to exact 3-gram match
         if (sz < 2) return 0;
         uint32_t mend = 0u;
         if (!lookup(keys3_, vals3_, gens3_, key3(hist_[sz - 2], hist_[sz - 1], anchor), mend)) return 0;
@@ -439,11 +518,12 @@ private:
 
     std::vector<int32_t>  hist_;
     size_t                prompt_len_ = 0;
-    std::vector<uint64_t> keys3_, keys4_, keys6_, keys8_;
-    std::vector<uint32_t> vals3_, vals4_, vals6_, vals8_;
-    std::vector<uint32_t> gens3_, gens4_, gens6_, gens8_;
+    std::vector<uint64_t> keys3_, keys4_, keys6_, keys8_, pkeys6_, pkeys8_;
+    std::vector<uint32_t> vals3_, vals4_, vals6_, vals8_, pvals6_, pvals8_;
+    std::vector<uint32_t> gens3_, gens4_, gens6_, gens8_, pgens6_, pgens8_;
     uint32_t gen_ = 1u;
     int cooldown_ = 0;
+    int streak_ = 0;
 };
 
 } // namespace nemochonk

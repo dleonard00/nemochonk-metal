@@ -62,13 +62,15 @@ private:
 };
 
 struct GdpLayerState {
-    static constexpr int    RING_SLOTS = 10; // cur + up to 8 verify snapshots + snap_slot=9 (zero-replay 8-gram PLD!)
+    static constexpr int    RING_SLOTS = 18; // Slot 0: cur + up to 16 verify snapshots (K=15 PLD ZERO-REPLAY!) + snap_slot=17
+    static constexpr int    BATCH_RING_SLOTS = 8; // Slots 1..63: cur + up to 7 tree/verify snapshots (safe for c1..c64!)
     static constexpr size_t CONV_ONE   = 3ull * NemoChonkConfig::GDP_QKV_DIM * 2ull;
     static constexpr size_t STATE_ONE  = (size_t)NemoChonkConfig::GDP_HEADS * NemoChonkConfig::GDP_HV * NemoChonkConfig::GDP_HK * 4ull;
 
-    GpuSlice conv_ring;      // [7, 3, 16896] BF16 (709 KB)
-    GpuSlice state_ring;     // [7, 24, 64, 128] F32 (5.5 MB)
+    GpuSlice conv_ring;      // [ring_slots, 3, 16896] BF16
+    GpuSlice state_ring;     // [ring_slots, 24, 64, 128] F32
     int cur = 0;
+    int ring_slots = RING_SLOTS;
 
     void*    conv_ptr(int s)  const { return (uint8_t*)conv_ring.cpu_ptr  + (size_t)s * CONV_ONE; }
     void*    state_ptr(int s) const { return (uint8_t*)state_ring.cpu_ptr + (size_t)s * STATE_ONE; }
@@ -106,13 +108,30 @@ struct KVCacheSlot {
     XorShift64          rng{42ull};
     PromptLookupDrafter pld;
 
-    void allocate(MetalArena& arena, uint32_t max_ctx_len, bool with_mtp) {
+    void allocate(MetalArena& arena, uint32_t max_ctx_len, bool with_mtp, int gdp_rings = GdpLayerState::RING_SLOTS) {
+        if (allocated) {
+            if (max_ctx_len > max_ctx) {
+                // Elastic Adaptive-Capacity Upgrade: grow DSA/MTP KV caches if a long prompt lands on a short-ctx slot!
+                max_ctx = max_ctx_len;
+                for (uint32_t i = 0; i < NemoChonkConfig::NUM_DSA_LAYERS; ++i) {
+                    dsa[i].k_cache     = arena.alloc((size_t)max_ctx * NemoChonkConfig::DSA_HD * 2ull);
+                    dsa[i].v_cache     = arena.alloc((size_t)max_ctx * NemoChonkConfig::DSA_HD * 2ull);
+                    dsa[i].idx_k_cache = arena.alloc((size_t)max_ctx * NemoChonkConfig::IDX_HD * 2ull);
+                }
+                if (with_mtp) {
+                    mtp_dsa.k_cache     = arena.alloc((size_t)max_ctx * NemoChonkConfig::DSA_HD * 2ull);
+                    mtp_dsa.v_cache     = arena.alloc((size_t)max_ctx * NemoChonkConfig::DSA_HD * 2ull);
+                    mtp_dsa.idx_k_cache = arena.alloc((size_t)max_ctx * NemoChonkConfig::IDX_HD * 2ull);
+                }
+            }
+            return;
+        }
         max_ctx = max_ctx_len;
         has_mtp = with_mtp;
-        if (allocated) return;
         for (uint32_t i = 0; i < NemoChonkConfig::NUM_GDP_LAYERS; ++i) {
-            gdp[i].conv_ring  = arena.alloc((size_t)GdpLayerState::RING_SLOTS * GdpLayerState::CONV_ONE);
-            gdp[i].state_ring = arena.alloc((size_t)GdpLayerState::RING_SLOTS * GdpLayerState::STATE_ONE);
+            gdp[i].ring_slots = gdp_rings;
+            gdp[i].conv_ring  = arena.alloc((size_t)gdp_rings * GdpLayerState::CONV_ONE);
+            gdp[i].state_ring = arena.alloc((size_t)gdp_rings * GdpLayerState::STATE_ONE);
         }
         for (uint32_t i = 0; i < NemoChonkConfig::NUM_DSA_LAYERS; ++i) {
             dsa[i].k_cache     = arena.alloc((size_t)max_ctx * NemoChonkConfig::DSA_HD * 2ull);
@@ -125,8 +144,8 @@ struct KVCacheSlot {
             mtp_dsa.idx_k_cache = arena.alloc((size_t)max_ctx * NemoChonkConfig::IDX_HD * 2ull);
         }
         mtp_h_save  = arena.alloc((size_t)NemoChonkConfig::H * 2ull);
-        mtp_pend_h  = arena.alloc(16ull * NemoChonkConfig::H * 2ull);
-        mtp_pend_id = arena.alloc(16ull * sizeof(int32_t));
+        mtp_pend_h  = arena.alloc(64ull * NemoChonkConfig::H * 2ull);
+        mtp_pend_id = arena.alloc(64ull * sizeof(int32_t));
         allocated = true;
     }
 

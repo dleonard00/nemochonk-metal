@@ -22,7 +22,7 @@ export NEMOCHONK_MODEL_DIR="$MODEL_DIR"
 HOST="${HOST:-0.0.0.0}"
 PORT="${PORT:-8112}"
 MAX_CTX="${MAX_CTX:-24576}"
-SLOTS="${NEMOCHONK_SLOTS:-32}"
+SLOTS="${NEMOCHONK_SLOTS:-64}"
 USE_PY="${NEMOCHONK_USE_PYTHON_SERVER:-0}"
 
 LOG_DIR="$DIR/logs"
@@ -39,7 +39,7 @@ Environment variables:
   HOST                             Bind host (default: 0.0.0.0)
   PORT                             Bind port (default: 8112)
   MAX_CTX                          Max context per slot (default: 24576)
-  NEMOCHONK_SLOTS                  Concurrent KV/GDP slots 1..16 (default: 16, lazy KV)
+  NEMOCHONK_SLOTS                  Concurrent KV/GDP slots 1..64 (default: 64, elastic lazy KV)
   NEMOCHONK_USE_PYTHON_SERVER      Set 1 to fall back to legacy Python server.py (default: 0 -> native C++20 nemochonk-http)
   NEMOCHONK_BATCH_K                Batched concurrent MTP depth: 0..3 or -1 Move 37 Ragged R* (default: -1)
   NEMOCHONK_C1_ADAPT               Adaptive MTP depth d=2..6 (default: 1)
@@ -100,7 +100,7 @@ cmd_start() {
             echo "nemochonk-metal ready on :${PORT} (pid $(cat "$PIDFILE"))"
             exit 0
         fi
-        sleep 0.25
+        sleep 0.1
     done
     echo "nemochonk-metal failed to become healthy; check $LOGFILE" >&2
     exit 1

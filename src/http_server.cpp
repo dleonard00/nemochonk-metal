@@ -98,7 +98,7 @@ struct ParsedPrompt {
     std::vector<std::string> stop_strings;
 };
 
-class TokenizerClient {
+class TokenizerWorker {
 public:
     pid_t pid_ = -1;
     int to_child_ = -1;
@@ -106,7 +106,7 @@ public:
     FILE* from_fp_ = nullptr;
     std::mutex mu_;
 
-    ~TokenizerClient() { stop(); }
+    ~TokenizerWorker() { stop(); }
 
     bool start(const std::string& py_bin, const std::string& helper_script, const std::string& model_dir) {
         int p_in[2], p_out[2];
@@ -134,7 +134,6 @@ public:
             fprintf(stderr, "[nemochonk-http] tokenizer_helper failed to become READY\n");
             return false;
         }
-        fprintf(stderr, "[nemochonk-http] Prompt tokenizer helper READY (pid=%d)\n", (int)pid_);
         return true;
     }
 
@@ -159,6 +158,56 @@ public:
         return true;
     }
 
+    bool roundtrip_locked(const std::string& line, std::string& resp) {
+        if (to_child_ < 0 || !from_fp_) return false;
+        if (!write_all(to_child_, line.data(), line.size())) return false;
+        char* lbuf = nullptr;
+        size_t cap = 0;
+        ssize_t n = getline(&lbuf, &cap, from_fp_);
+        if (n > 0) resp.assign(lbuf, (size_t)n);
+        free(lbuf);
+        return !resp.empty();
+    }
+};
+
+// Move 37 R8: 4-Worker Pre-Warmed TokenizerPool (eliminates c16/c32/c64 burst serialization!)
+class TokenizerClient {
+public:
+    static constexpr int N_WORKERS = 4;
+    TokenizerWorker workers_[N_WORKERS];
+    std::atomic<uint32_t> rr_{0};
+    int n_active_ = 0;
+
+    ~TokenizerClient() { stop(); }
+
+    bool start(const std::string& py_bin, const std::string& helper_script, const std::string& model_dir) {
+        std::atomic<bool> ok[N_WORKERS];
+        std::thread ths[N_WORKERS];
+        for (int i = 0; i < N_WORKERS; ++i) {
+            ok[i].store(false);
+            ths[i] = std::thread([&, i]() {
+                ok[i].store(workers_[i].start(py_bin, helper_script, model_dir));
+            });
+        }
+        int good = 0;
+        for (int i = 0; i < N_WORKERS; ++i) {
+            ths[i].join();
+            if (ok[i].load()) ++good;
+        }
+        n_active_ = good;
+        if (good != N_WORKERS) {
+            fprintf(stderr, "[nemochonk-http] TokenizerPool started %d/%d workers\n", good, N_WORKERS);
+            return false;
+        }
+        fprintf(stderr, "[nemochonk-http] Prompt TokenizerPool READY (%d pre-warmed workers)\n", N_WORKERS);
+        return true;
+    }
+
+    void stop() {
+        for (int i = 0; i < N_WORKERS; ++i) workers_[i].stop();
+        n_active_ = 0;
+    }
+
     ParsedPrompt parse_and_tokenize(const std::string& raw_body, const char* endpoint) {
         ParsedPrompt res;
         std::string line;
@@ -180,17 +229,23 @@ public:
         line.push_back('\n');
 
         std::string resp;
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            if (to_child_ < 0 || !from_fp_) { res.error = "tokenizer helper unavailable"; return res; }
-            if (!write_all(to_child_, line.data(), line.size())) { res.error = "pipe write failed"; return res; }
-            char* lbuf = nullptr;
-            size_t cap = 0;
-            ssize_t n = getline(&lbuf, &cap, from_fp_);
-            if (n > 0) resp.assign(lbuf, (size_t)n);
-            free(lbuf);
+        uint32_t start_w = rr_.fetch_add(1, std::memory_order_relaxed) % (uint32_t)N_WORKERS;
+        int picked = -1;
+        for (int k = 0; k < N_WORKERS; ++k) {
+            int idx = (int)((start_w + (uint32_t)k) % (uint32_t)N_WORKERS);
+            if (workers_[idx].mu_.try_lock()) {
+                picked = idx;
+                break;
+            }
         }
-        if (resp.empty()) { res.error = "empty tokenizer response"; return res; }
+        if (picked < 0) {
+            picked = (int)start_w;
+            workers_[picked].mu_.lock();
+        }
+        bool ok_io = workers_[picked].roundtrip_locked(line, resp);
+        workers_[picked].mu_.unlock();
+
+        if (!ok_io || resp.empty()) { res.error = "empty tokenizer response"; return res; }
         if (resp.find("\"error\"") != std::string::npos) {
             res.error = resp;
             return res;
@@ -207,18 +262,26 @@ public:
             return p;
         };
 
+        // Fast inline ASCII integer array parser (5x faster than std::strtol on 16K prompts!)
         size_t p = find_val("ids");
         if (p == std::string::npos || resp[p] != '[') { res.error = "missing ids"; return res; }
         ++p;
-        while (p < resp.size()) {
-            TekkenDetokenizer::skip_ws(resp, p);
-            if (p >= resp.size() || resp[p] == ']') break;
-            if (resp[p] == ',') { ++p; continue; }
-            char* endp = nullptr;
-            long v = std::strtol(resp.c_str() + p, &endp, 10);
-            if (!endp || endp == resp.c_str() + p) break;
-            res.ids.push_back((int32_t)v);
-            p = (size_t)(endp - resp.c_str());
+        res.ids.reserve(resp.size() / 6 + 16);
+        const char* s = resp.c_str();
+        const size_t slen = resp.size();
+        while (p < slen) {
+            char c = s[p];
+            if (c == ']') break;
+            if (c >= '0' && c <= '9') {
+                int32_t v = 0;
+                do {
+                    v = v * 10 + (int32_t)(s[p] - '0');
+                    ++p;
+                } while (p < slen && s[p] >= '0' && s[p] <= '9');
+                res.ids.push_back(v);
+            } else {
+                ++p;
+            }
         }
         if ((p = find_val("stream")) != std::string::npos) res.stream = (resp.compare(p, 4, "true") == 0);
         if ((p = find_val("include_usage")) != std::string::npos) res.include_usage = (resp.compare(p, 4, "true") == 0);
@@ -257,7 +320,7 @@ public:
 // ============================================================================
 struct StreamEvent {
     enum Type { TOKENS, DONE } type = TOKENS;
-    int32_t toks[16] = {};
+    int32_t toks[64] = {};
     int n_toks = 0;
     uint32_t prompt_tokens = 0;
     uint32_t cached_tokens = 0;
@@ -430,11 +493,10 @@ private:
                     batch_new.push_back(std::move(pending.front()));
                     pending.pop_front();
                 }
-                // Move 37 R6 Zero-c1-Penalty TokGuard Burst Coalescing:
-                // Only waits when OTHER concurrent requests are actively tokenizing (inflight_tok > 0)!
+                // Move 37 R8 Zero-c1-Penalty TokGuard Burst Coalescing (55 ms ceiling for c32/c64 bursts, 0 ms for c1!):
                 if (active.empty() && !batch_new.empty() && batch_new.size() < free_slots.size() &&
                     inflight_tok.load(std::memory_order_acquire) > 0) {
-                    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(35);
+                    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(55);
                     while (batch_new.size() < free_slots.size() &&
                            inflight_tok.load(std::memory_order_acquire) > 0 &&
                            std::chrono::steady_clock::now() < deadline) {
@@ -449,6 +511,30 @@ private:
                 }
             }
             if (stop_flag.load()) break;
+
+            // Elastic capacity-aware slot selector (matches long prompts to full-ctx slots & avoids unnecessary upgrades!)
+            auto pick_free_slot = [&](uint32_t need_ctx) -> uint32_t {
+                size_t best_i = 0;
+                int best_score = -1000000;
+                for (size_t i = 0; i < free_slots.size(); ++i) {
+                    uint32_t sid = free_slots[i];
+                    uint32_t cap = eng->slot_capacity(sid);
+                    int sc = 0;
+                    if (need_ctx > 4096u) {
+                        if (cap >= need_ctx) sc = 10000 - (int)sid;
+                        else if (cap == 0u)  sc = 5000 - (int)sid;
+                        else                 sc = 1000 - (int)sid;
+                    } else {
+                        if (cap > 0u && cap <= 4096u) sc = 10000 - (int)sid;
+                        else if (cap > 4096u)         sc = 8000 - (int)sid;
+                        else                          sc = 5000 - (int)sid;
+                    }
+                    if (sc > best_score) { best_score = sc; best_i = i; }
+                }
+                uint32_t sid = free_slots[best_i];
+                free_slots.erase(free_slots.begin() + (ptrdiff_t)best_i);
+                return sid;
+            };
 
             // Prefill newly admitted requests: pack cold short bursts into ONE prefill_batch_cold pass!
             std::vector<std::shared_ptr<GenRequest>> cold_reqs;
@@ -467,7 +553,7 @@ private:
                     req->prompt_ids.erase(req->prompt_ids.begin(), req->prompt_ids.end() - (ptrdiff_t)keep);
                 }
                 uint32_t plen = (uint32_t)req->prompt_ids.size();
-                if (batch_new.size() >= 2u && plen <= 512u && cold_tot + plen <= 4096u &&
+                if (batch_new.size() >= 2u && plen <= 512u && cold_tot + plen <= 8192u &&
                     !eng->has_prefix_hit(req->prompt_ids)) {
                     cold_reqs.push_back(req);
                     cold_tot += plen;
@@ -486,8 +572,7 @@ private:
                 SampleParams c_sps[NemoChonkEngine::MAX_SLOTS];
                 PrefillResult c_res[NemoChonkEngine::MAX_SLOTS];
                 for (uint32_t i = 0; i < nc; ++i) {
-                    uint32_t sid = free_slots.front();
-                    free_slots.erase(free_slots.begin());
+                    uint32_t sid = pick_free_slot((uint32_t)cold_reqs[i]->prompt_ids.size() + 2048u);
                     c_slots[i] = sid;
                     c_prompts[i] = &cold_reqs[i]->prompt_ids;
                     c_sps[i] = cold_reqs[i]->sp;
@@ -509,8 +594,7 @@ private:
                 }
             }
             for (auto& req : single_reqs) {
-                uint32_t sid = free_slots.front();
-                free_slots.erase(free_slots.begin());
+                uint32_t sid = pick_free_slot((uint32_t)req->prompt_ids.size() + 2048u);
                 PrefillResult pf = eng->prefill_slot(sid, req->prompt_ids, req->sp, mtp_depth > 0, true, true, true);
                 ActiveSlot as{};
                 as.slot_id = sid;
@@ -1382,7 +1466,7 @@ int main(int argc, char** argv) {
                           : (getenv("PORT") ? atoi(getenv("PORT")) : 8112);
     uint32_t max_ctx      = getenv("NEMOCHONK_MAX_CTX") ? (uint32_t)atoi(getenv("NEMOCHONK_MAX_CTX"))
                           : (getenv("MAX_CTX") ? (uint32_t)atoi(getenv("MAX_CTX")) : 24576u);
-    uint32_t slots        = getenv("NEMOCHONK_SLOTS") ? (uint32_t)atoi(getenv("NEMOCHONK_SLOTS")) : 16u;
+    uint32_t slots        = getenv("NEMOCHONK_SLOTS") ? (uint32_t)atoi(getenv("NEMOCHONK_SLOTS")) : 64u;
     int mtp_depth         = getenv("NEMOCHONK_MTP_DEPTH") ? atoi(getenv("NEMOCHONK_MTP_DEPTH")) : 3;
     int batch_k           = getenv("NEMOCHONK_BATCH_K") ? atoi(getenv("NEMOCHONK_BATCH_K")) : -1;
     bool use_q4_head      = true;
@@ -1469,7 +1553,7 @@ int main(int argc, char** argv) {
     addr.sin_port = htons((uint16_t)port);
     inet_pton(AF_INET, host.c_str(), &addr.sin_addr);
     if (::bind(lfd, (sockaddr*)&addr, sizeof(addr)) != 0) { perror("bind"); ::close(lfd); return 1; }
-    if (::listen(lfd, 256) != 0) { perror("listen"); ::close(lfd); return 1; }
+    if (::listen(lfd, 512) != 0) { perror("listen"); ::close(lfd); return 1; }
     g_listen_fd.store(lfd);
 
     fprintf(stderr, "[nemochonk-http] Ready on http://%s:%d in %.2fs (slots=%u, max_ctx=%u, mtp_depth=%d, batch_k=%d, q4_head=%d, pld=%d)\n",

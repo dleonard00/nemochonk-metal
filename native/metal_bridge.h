@@ -29,6 +29,8 @@ typedef struct {
 
 // Lifecycle
 MMContext* mm_init(const char* metallib_path);
+MMContext* mm_init_device(void);
+int mm_load_libraries(MMContext* ctx, const char* metallib_path);
 void mm_destroy(MMContext* ctx);
 void mm_get_device_info(MMContext* ctx, MMDeviceInfo* out_info);
 
@@ -60,6 +62,7 @@ void mm_residency_release(MMContext* ctx);
 
 // Compute pipeline from loaded metallib
 MMPipeline* mm_pipeline_create(MMContext* ctx, const char* fn_name);
+int mm_pipelines_create_parallel(MMContext* ctx, const char* const* fn_names, MMPipeline** out_pipes, uint32_t count);
 void mm_pipeline_destroy(MMPipeline* pipe);
 uint32_t mm_pipeline_max_threads(const MMPipeline* pipe);
 uint32_t mm_pipeline_simd_width(const MMPipeline* pipe);
