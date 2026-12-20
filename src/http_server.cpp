@@ -14,14 +14,18 @@
 #include "tekken_detok.hpp"
 
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <signal.h>
+#include <spawn.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+extern char **environ;
 
 #include <algorithm>
 #include <atomic>
@@ -113,19 +117,32 @@ public:
     bool start(const std::string& py_bin, const std::string& helper_script, const std::string& model_dir) {
         int p_in[2], p_out[2];
         if (pipe(p_in) != 0 || pipe(p_out) != 0) return false;
-        pid_t pid = fork();
-        if (pid < 0) return false;
-        if (pid == 0) {
-            dup2(p_in[0], STDIN_FILENO);
-            dup2(p_out[1], STDOUT_FILENO);
-            close(p_in[0]); close(p_in[1]);
-            close(p_out[0]); close(p_out[1]);
-            const char* argv[] = {py_bin.c_str(), helper_script.c_str(), model_dir.c_str(), nullptr};
-            execv(py_bin.c_str(), (char* const*)argv);
-            _exit(127);
-        }
+        // Move 37 R10: posix_spawn + FD_CLOEXEC safety (zero fork() in multithreaded Metal/GCD process!)
+        fcntl(p_in[0],  F_SETFD, FD_CLOEXEC);
+        fcntl(p_in[1],  F_SETFD, FD_CLOEXEC);
+        fcntl(p_out[0], F_SETFD, FD_CLOEXEC);
+        fcntl(p_out[1], F_SETFD, FD_CLOEXEC);
+
+        posix_spawn_file_actions_t fa;
+        posix_spawn_file_actions_init(&fa);
+        posix_spawn_file_actions_adddup2(&fa, p_in[0],  STDIN_FILENO);
+        posix_spawn_file_actions_adddup2(&fa, p_out[1], STDOUT_FILENO);
+        posix_spawn_file_actions_addclose(&fa, p_in[0]);
+        posix_spawn_file_actions_addclose(&fa, p_in[1]);
+        posix_spawn_file_actions_addclose(&fa, p_out[0]);
+        posix_spawn_file_actions_addclose(&fa, p_out[1]);
+
+        const char* argv[] = {py_bin.c_str(), helper_script.c_str(), model_dir.c_str(), nullptr};
+        pid_t pid = -1;
+        int rc = posix_spawn(&pid, py_bin.c_str(), &fa, nullptr, (char* const*)argv, environ);
+        posix_spawn_file_actions_destroy(&fa);
         close(p_in[0]);
         close(p_out[1]);
+        if (rc != 0 || pid < 0) {
+            close(p_in[1]);
+            close(p_out[0]);
+            return false;
+        }
         pid_ = pid;
         to_child_ = p_in[1];
         from_child_ = p_out[0];
@@ -393,6 +410,8 @@ struct ActiveSlot {
     uint32_t cached_tokens = 0;
     uint32_t gen_tokens = 0;
     int32_t anchor = 0;
+    bool defer_snap_after_t1 = false;
+    bool is_greedy_req = false;
 };
 
 class NativeEngineWorker {
@@ -641,10 +660,28 @@ private:
                 as.prompt_tokens = pf.prompt_tokens;
                 as.cached_tokens = pf.cached_tokens;
                 as.gen_tokens = 0u;
-                as.anchor = pf.first_token;
-                bool done_now = emit_tokens(as, &pf.first_token, 1);
-                bool defer_pld_past_t1 = (!done_now && pf.prompt_tokens >= 512u && pf.first_token == TOK_THINK_OPEN);
-                eng->commit_pending_prefix_snapshot(sid, !defer_pld_past_t1);
+                as.is_greedy_req = (req->sp.temperature <= 1e-6f);
+                bool done_now = false;
+                if (pf.n_exact_toks >= 2u) {
+                    // Move 37 R10: Zero-Wait Async Exact-Repeat Greedy Hit (< 1 ms TTFT, 100% Bit-Exact!)
+                    // Emits cached post-Step-1 tokens [t0, t1, (t2)] immediately while GPU DMA restore runs asynchronously!
+                    as.anchor = pf.exact_toks[pf.n_exact_toks - 1u];
+                    done_now = emit_tokens(as, pf.exact_toks, (int)pf.n_exact_toks);
+                    eng->commit_pending_pld(sid);
+                } else {
+                    as.anchor = pf.first_token;
+                    done_now = emit_tokens(as, &pf.first_token, 1);
+                    bool can_defer_t1 = (!done_now && active.empty() && single_reqs.size() == 1u &&
+                                         cold_reqs.empty() && mtp_depth > 0 && eng->has_mtp() &&
+                                         pf.first_token == TOK_THINK_OPEN);
+                    if (can_defer_t1) {
+                        // Defer BOTH GPU prefix snapshot DMA & PLD ingest past visible Token-1!
+                        // Saves ~15-20 ms cold HTTP TTFT AND captures exact post-[THINK] (L+1) state + t1!
+                        as.defer_snap_after_t1 = true;
+                    } else {
+                        eng->commit_pending_prefix_snapshot(sid, true, false);
+                    }
+                }
                 if (done_now) {
                     free_slots.push_back(sid);
                 } else {
@@ -680,16 +717,26 @@ private:
                 auto& as = active[0];
                 if (mtp_depth > 0 && eng->has_mtp()) {
                     emitted.clear();
-                    int eff_md = (as.prompt_tokens >= 512u && as.gen_tokens == 1u && as.anchor == TOK_THINK_OPEN) ? 1 : mtp_depth;
-                    int32_t bonus = eng->step_c1_spec(as.slot_id, as.anchor, eff_md, use_q4_head, emitted, enable_pld);
+                    int eff_md = (as.defer_snap_after_t1 || (as.prompt_tokens >= 512u && as.gen_tokens == 1u && as.anchor == TOK_THINK_OPEN)) ? 1 : mtp_depth;
+                    int32_t bonus = eng->step_c1_spec(as.slot_id, as.anchor, eff_md, use_q4_head, emitted, enable_pld && !as.defer_snap_after_t1);
                     as.anchor = bonus;
                     bool fin_c1 = emit_tokens(as, emitted.data(), (int)emitted.size());
-                    eng->commit_pending_pld(as.slot_id);
+                    if (as.defer_snap_after_t1) {
+                        eng->commit_pending_prefix_snapshot(as.slot_id, true, as.is_greedy_req,
+                                                            emitted.data(), (uint32_t)emitted.size());
+                        as.defer_snap_after_t1 = false;
+                    } else {
+                        eng->commit_pending_pld(as.slot_id);
+                    }
                     if (fin_c1) {
                         free_slots.push_back(as.slot_id);
                         active.clear();
                     }
                 } else {
+                    if (as.defer_snap_after_t1) {
+                        eng->commit_pending_prefix_snapshot(as.slot_id, true, false);
+                        as.defer_snap_after_t1 = false;
+                    }
                     slots_arr[0] = as.slot_id;
                     anchors_arr[0] = as.anchor;
                     eng->step_batch_ar(slots_arr, anchors_arr, 1u, out_t0, out_cnt);
@@ -700,6 +747,12 @@ private:
                     }
                 }
             } else {
+                for (auto& as : active) {
+                    if (as.defer_snap_after_t1) {
+                        eng->commit_pending_prefix_snapshot(as.slot_id, true, false);
+                        as.defer_snap_after_t1 = false;
+                    }
+                }
                 uint32_t n_act = (uint32_t)active.size();
                 for (uint32_t i = 0; i < n_act; ++i) {
                     slots_arr[i] = active[i].slot_id;

@@ -7,6 +7,7 @@
 #include <vector>
 #include <algorithm>
 #include <initializer_list>
+#include <dispatch/dispatch.h>
 #include "config.hpp"
 #include "weights.hpp"
 #include "kv_cache.hpp"
@@ -31,6 +32,8 @@ struct MtpStats {
 
 struct PrefillResult {
     int32_t  first_token = 0;
+    int32_t  exact_toks[4] = {0, 0, 0, 0};
+    uint32_t n_exact_toks = 0;
     uint32_t cached_tokens = 0;
     uint32_t prompt_tokens = 0;
 };
@@ -197,7 +200,14 @@ public:
             // R9 Kernels
             {"gemm_q4_draft_head_nax_r9", &pso_q4_head_nax_r9_},
             {"moe_mxfp4_w1_r9_m64_bk64", &pso_moe_w1_r9_m64_},
-            {"moe_mxfp4_w2_contig_r9_m64_bk64", &pso_moe_w2_r9_m64_}
+            {"moe_mxfp4_w2_contig_r9_m64_bk64", &pso_moe_w2_r9_m64_},
+            // R10 Kernels
+            {"gemm_bf16_lmhead_m128_r10", &pso_bf16_lmhead_m128_r10_},
+            {"filter_cand_extract_r10", &pso_filter_ext_r10_},
+            {"dsa_sdpa_mqa_g4_r10", &pso_dsa_sdpa_g4_r10_},
+            {"gemm_bf16_nax_r10_m128_n64", &pso_bf16_nax_r10_m128_n64_},
+            {"gdp_wy48_prep_r10", &pso_gdp_wy48_prep_r10_},
+            {"dsa_indexer_topk_r10", &pso_idx_topk_r10_}
         };
         constexpr uint32_t N_PSO = (uint32_t)(sizeof(pso_tbl) / sizeof(pso_tbl[0]));
         std::vector<const char*> pso_names(N_PSO);
@@ -238,6 +248,13 @@ public:
         if (const char* e3m = std::getenv("NEMOCHONK_3BKT_MAX_B"))       moe_3bkt_max_b_   = (uint32_t)std::clamp(std::atoi(e3m), 64, 256);
         if (const char* em6 = std::getenv("NEMOCHONK_BF16_M64_R9"))      use_bf16_m64_r9_  = (std::atoi(em6) != 0);
         if (const char* ecp = std::getenv("NEMOCHONK_C1_PLD_3BKT"))      use_c1_pld_3bkt_  = (std::atoi(ecp) != 0);
+        if (const char* elh = std::getenv("NEMOCHONK_LMHEAD_R10"))       use_lmhead_r10_   = (std::atoi(elh) != 0);
+        if (const char* efr = std::getenv("NEMOCHONK_FILTER_R10"))       use_filter_r10_   = (std::atoi(efr) != 0);
+        if (const char* eps = std::getenv("NEMOCHONK_PAR_SAMPLE_R10"))   use_par_sample_r10_ = (std::atoi(eps) != 0);
+        if (const char* eds = std::getenv("NEMOCHONK_DSA_SDPA_R10"))     dsa_sdpa_r10_mode_ = std::atoi(eds);
+        if (const char* ebr = std::getenv("NEMOCHONK_BF16_PF_R10"))      bf16_pf_r10_mode_ = std::atoi(ebr);
+        if (const char* ewy = std::getenv("NEMOCHONK_WY_PREP_R10"))      use_wy_prep_r10_  = (std::atoi(ewy) != 0);
+        if (const char* eit = std::getenv("NEMOCHONK_IDX_TOPK_R10"))     use_idx_topk_r10_ = (std::atoi(eit) != 0);
         if (const char* ec = std::getenv("NEMOCHONK_MAX_CHUNK")) {
             int cv = std::atoi(ec);
             if (cv >= 1024 && (uint32_t)cv <= MAX_CHUNK) chunk_cap_ = (uint32_t)cv;
@@ -304,6 +321,7 @@ public:
     }
 
     void shutdown() {
+        wait_pending_dma_cpu();
         prefix_cache_.clear();
         if (ctx_) mm_residency_release(ctx_);
         if (at_) { mm_argtable_destroy(at_); at_ = nullptr; }
@@ -360,6 +378,13 @@ public:
     void set_3bkt_max_b(uint32_t b) { moe_3bkt_max_b_ = b; }
     void set_bf16_m64_r9(bool v)  { use_bf16_m64_r9_  = v; }
     void set_c1_pld_3bkt(bool v)  { use_c1_pld_3bkt_  = v; }
+    void set_lmhead_r10(bool v)   { use_lmhead_r10_   = v; }
+    void set_filter_r10(bool v)   { use_filter_r10_   = v; }
+    void set_par_sample_r10(bool v) { use_par_sample_r10_ = v; }
+    void set_dsa_sdpa_r10(int m)  { dsa_sdpa_r10_mode_ = m; }
+    void set_bf16_pf_r10(int m)   { bf16_pf_r10_mode_ = m; }
+    void set_wy_prep_r10(bool v)  { use_wy_prep_r10_  = v; }
+    void set_idx_topk_r10(bool v) { use_idx_topk_r10_ = v; }
 
     void bench_q4_draft_head_ab(uint32_t B) {
         if (!w_.draft_head_q4.loaded || B == 0u || B > MAX_VERIFY_B) return;
@@ -407,19 +432,42 @@ public:
         }
     }
 
-    void commit_pending_prefix_snapshot(uint32_t slot, bool ingest_pld = true) {
+    void commit_pending_prefix_snapshot(uint32_t slot, bool ingest_pld = true,
+                                        bool save_post_step1_greedy = false,
+                                        const int32_t* step1_emitted = nullptr,
+                                        uint32_t n_step1_emitted = 0u) {
         if (ingest_pld) commit_pending_pld(slot);
         if (pend_snap_.valid && pend_snap_.slot == slot) {
             if (pend_snap_.gdp_snap_slot >= 0) {
                 prefix_cache_.save_from_snap(pend_snap_.tokens.data(), pend_snap_.save_pt, kv_[slot],
-                                             pend_snap_.gdp_snap_slot, s_final_h_.buf, pend_snap_.h_off);
+                                             pend_snap_.gdp_snap_slot, nullptr, 0, pend_snap_.h_copy);
             } else {
                 prefix_cache_.save(pend_snap_.tokens.data(), pend_snap_.save_pt, kv_[slot]);
             }
             pend_snap_.valid = false;
         }
         if (pend_exact_.valid && pend_exact_.slot == slot) {
-            prefix_cache_.save(pend_exact_.tokens.data(), (uint32_t)pend_exact_.tokens.size(), kv_[slot]);
+            if (save_post_step1_greedy && step1_emitted && n_step1_emitted >= 1u && n_step1_emitted <= 3u) {
+                auto& kv = kv_[slot];
+                if (kv.mtp_pend_cnt > 0u) {
+                    mm_cmd_begin(ctx_);
+                    mm_enc_begin(ctx_);
+                    encode_mtp_kv_refresh(slot);
+                    mm_enc_end(ctx_);
+                    mm_cmd_submit_and_wait(ctx_, nullptr);
+                    kv.mtp_pend_cnt = 0u;
+                }
+                int32_t toks[4];
+                toks[0] = pend_exact_.t0_tok;
+                for (uint32_t i = 0; i < n_step1_emitted; ++i) toks[1u + i] = step1_emitted[i];
+                prefix_cache_.save_exact_post_step1(pend_exact_.tokens.data(), (uint32_t)pend_exact_.tokens.size(),
+                                                    kv, toks, 1u + n_step1_emitted);
+            } else {
+                const int32_t* t0p = pend_exact_.is_greedy ? &pend_exact_.t0_tok : nullptr;
+                prefix_cache_.save_from_snap(pend_exact_.tokens.data(), (uint32_t)pend_exact_.tokens.size(),
+                                             kv_[slot], pend_exact_.t0_gdp_slot, nullptr, 0, pend_exact_.t0_h_copy,
+                                             t0p, pend_exact_.is_greedy ? 1u : 0u);
+            }
             pend_exact_.valid = false;
         }
     }
@@ -429,6 +477,7 @@ public:
                                const SampleParams& sp, bool prime_mtp = true,
                                bool use_prefix_cache = true, bool save_prefix_cache = true,
                                bool defer_save = false) {
+        wait_pending_dma_cpu();
         ensure_slot_allocated(slot, (uint32_t)prompt_ids.size() + 2048u);
         auto& kv = kv_[slot];
         kv.reset();
@@ -436,6 +485,38 @@ public:
         kv.sp = sp;
         kv.rng = XorShift64(sp.seed);
         pend_pld_.valid = false;
+        pend_snap_.valid = false;
+        pend_exact_.valid = false;
+
+        PrefillResult res{};
+        res.prompt_tokens = (uint32_t)prompt_ids.size();
+        if (prompt_ids.empty()) return res;
+
+        // Move 37 R10: Zero-Wait Async Exact-Repeat Greedy Hit (< 1 ms TTFT, 100% Bit-Exact!)
+        if (use_prefix_cache && sp.temperature <= 1e-6f && prompt_ids.size() >= 32) {
+            int32_t ex_toks[4] = {-1, -1, -1, -1};
+            uint32_t n_ex = 0u;
+            uint64_t dma_tk = 0;
+            uint32_t ex = prefix_cache_.restore_exact_greedy_async(prompt_ids, kv, ex_toks, n_ex, dma_tk);
+            if (ex == (uint32_t)prompt_ids.size() && n_ex >= 1u) {
+                pending_dma_ticket_ = dma_tk;
+                res.cached_tokens = ex;
+                res.first_token = ex_toks[0];
+                res.n_exact_toks = n_ex;
+                for (uint32_t i = 0; i < n_ex && i < 4u; ++i) res.exact_toks[i] = ex_toks[i];
+                if (defer_save) {
+                    pend_pld_.valid = true;
+                    pend_pld_.slot = slot;
+                    pend_pld_.tokens = prompt_ids;
+                    for (uint32_t i = 0; i + 1u < n_ex; ++i) pend_pld_.tokens.push_back(ex_toks[i]);
+                } else {
+                    kv.pld.ingest(prompt_ids.data(), prompt_ids.size());
+                    for (uint32_t i = 0; i + 1u < n_ex; ++i) kv.pld.push(ex_toks[i]);
+                }
+                return res;
+            }
+        }
+
         if (defer_save) {
             pend_pld_.valid = true;
             pend_pld_.slot = slot;
@@ -443,10 +524,6 @@ public:
         } else {
             kv.pld.ingest(prompt_ids.data(), prompt_ids.size());
         }
-
-        PrefillResult res{};
-        res.prompt_tokens = (uint32_t)prompt_ids.size();
-        if (prompt_ids.empty()) return res;
 
         uint32_t cached = 0u;
         if (use_prefix_cache && prompt_ids.size() >= 32) {
@@ -464,8 +541,6 @@ public:
             uint32_t cand = (total > 32u) ? ((total - 16u) & ~15u) : 0u;
             if (cand > cached + 16u && cand < total) save_pt = cand;
         }
-        pend_snap_.valid = false;
-        pend_exact_.valid = false;
 
         const uint32_t pf_topk = (sp.temperature > 1e-6f && sp.top_k >= 1 && sp.top_k <= 64) ? (uint32_t)sp.top_k : 0u;
         const bool pf_extract  = (sp.temperature > 1e-6f && pf_topk == 0u);
@@ -525,6 +600,9 @@ public:
                     pend_snap_.save_pt = save_pt;
                     pend_snap_.gdp_snap_slot = kv.gdp[0].ring_slots - 1;
                     pend_snap_.h_off = h_off;
+                    std::memcpy(pend_snap_.h_copy,
+                                (const uint8_t*)s_final_h_.cpu_ptr + (size_t)(snap_rel - 1u) * NemoChonkConfig::H * 2ull,
+                                (size_t)NemoChonkConfig::H * 2ull);
                 } else {
                     prefix_cache_.save_from_snap(prompt_ids.data(), save_pt, kv, kv.gdp[0].ring_slots - 1, s_final_h_.buf, h_off);
                 }
@@ -535,22 +613,27 @@ public:
             }
         }
 
-        if (save_prefix_cache && total >= 64u && cached < total && kv.has_mtp && kv.mtp_pos == total - 1u) {
-            if (defer_save) {
-                pend_exact_.valid = true;
-                pend_exact_.slot = slot;
-                pend_exact_.tokens = prompt_ids;
-            } else {
-                prefix_cache_.save(prompt_ids.data(), total, kv);
-            }
-        }
-
         if (sp.temperature <= 1e-6f) {
             res.first_token = ((const int32_t*)s_out_tok_.cpu_ptr)[0];
         } else {
             SparseDist dist;
             build_dist_from_gpu(0u, sp, dist);
             res.first_token = dist.sample(kv.rng);
+        }
+
+        if (save_prefix_cache && total >= 64u && cached < total && kv.has_mtp && kv.mtp_pos == total - 1u) {
+            if (defer_save) {
+                pend_exact_.valid = true;
+                pend_exact_.slot = slot;
+                pend_exact_.tokens = prompt_ids;
+                pend_exact_.is_greedy = (sp.temperature <= 1e-6f);
+                pend_exact_.t0_tok = res.first_token;
+                pend_exact_.t0_gdp_slot = kv.gdp[0].cur;
+                std::memcpy(pend_exact_.t0_h_copy, kv.mtp_h_save.cpu_ptr, (size_t)NemoChonkConfig::H * 2ull);
+            } else {
+                const int32_t* t0p = (sp.temperature <= 1e-6f) ? &res.first_token : nullptr;
+                prefix_cache_.save(prompt_ids.data(), total, kv, t0p, (sp.temperature <= 1e-6f) ? 1u : 0u);
+            }
         }
         return res;
     }
@@ -610,6 +693,7 @@ public:
         std::memcpy(s_mtp_toks_.cpu_ptr, last_rows, (size_t)n_slots * sizeof(uint32_t));
         bf16_r8_active_ = (use_bf16_r8_ && n_slots >= 8u);
 
+        wait_pending_dma_gpu();
         mm_cmd_begin(ctx_);
         mm_enc_begin(ctx_);
         {
@@ -776,8 +860,8 @@ public:
         const size_t H_BYTES = (size_t)NemoChonkConfig::H * 2ull;
         const float cand_margin = sample_margin(kv.sp);
 
-        int32_t verify_ids[64];
-        uint8_t parent[64] = {0};
+        int32_t verify_ids[128];
+        uint8_t parent[128] = {0};
         uint32_t S = 1u;
         verify_ids[0] = anchor;
         int lin_d = 0; // primary branch depth (for EMA/proposed stats)
@@ -788,7 +872,7 @@ public:
         const uint32_t c1_topk = (!is_greedy && kv.sp.top_k >= 1 && kv.sp.top_k <= 64) ? (uint32_t)kv.sp.top_k : 0u;
         if (is_greedy && enable_pld) {
             int pld_ord = 0;
-            int max_pld = std::min(63, (int)std::max(1u, kv.max_ctx > kv.seq_len + 2u ? (kv.max_ctx - kv.seq_len - 2u) : 1u));
+            int max_pld = std::min(127, (int)std::max(1u, kv.max_ctx > kv.seq_len + 2u ? (kv.max_ctx - kv.seq_len - 2u) : 1u));
             int pld_d = kv.pld.try_draft(anchor, max_pld, verify_ids + 1, &pld_ord);
             if ((pld_ord >= 6 && pld_d >= 2) || pld_d >= 3) {
                 for (int i = 1; i <= pld_d; ++i) parent[i] = (uint8_t)(i - 1);
@@ -801,6 +885,7 @@ public:
         kv.pld.push(anchor);
 
         if (!used_pld) {
+            wait_pending_dma_gpu();
             double t_d0 = now_s();
             uint32_t mp = kv.mtp_pos;
             if (is_greedy && !c1_adapt_ && !c1_tree_) {
@@ -1178,6 +1263,7 @@ public:
         // Long Escalating PLD (S >= ring_slots): zero-extra-KV-RAM global GDP backup + in-place fast scan!
         // Full accept -> ZERO replay! Partial reject -> restore backup & replay only keep_m accepted tokens!
         const bool long_pld = (used_pld && S >= (uint32_t)kv.gdp[0].ring_slots);
+        if (long_pld || used_pld) wait_pending_dma_cpu();
         if (long_pld) {
             uint8_t* cbak = (uint8_t*)s_gdp_pld_conv_bak_.cpu_ptr;
             uint8_t* sbak = (uint8_t*)s_gdp_pld_st_bak_.cpu_ptr;
@@ -1198,7 +1284,7 @@ public:
         }
 
         // Walk general tree from root=0 to extract exact winning path!
-        uint32_t win_path[65];
+        uint32_t win_path[129];
         win_path[0] = 0u;
         int n_acc = 0;
         int32_t bonus = 0;
@@ -1308,7 +1394,7 @@ public:
             }
             kv.mtp_pos += keep_m;
         } else {
-            if (kv.mtp_pend_cnt + keep_m > 64u) {
+            if (kv.mtp_pend_cnt + keep_m > kv.mtp_pend_cap) {
                 mm_cmd_begin(ctx_); mm_enc_begin(ctx_);
                 encode_mtp_kv_refresh(slot);
                 mm_enc_end(ctx_); mm_cmd_submit_and_wait(ctx_, nullptr);
@@ -1365,6 +1451,7 @@ public:
     void step_batch_ar(const uint32_t* slots, const int32_t* anchors, uint32_t n_slots,
                        int32_t* out_tok0, int32_t* out_cnt) {
         if (n_slots == 0u) return;
+        wait_pending_dma_gpu();
         bool all_greedy = true;
         uint32_t bat_topk = 0u;
         bool all_have_topk = true;
@@ -1410,6 +1497,7 @@ public:
     void step_batch_mtp_ragged(const uint32_t* slots, const int32_t* anchors, uint32_t n_slots,
                                bool use_q4_head, int32_t* out_toks_flat, int32_t* out_cnt) {
         if (n_slots == 0u) return;
+        wait_pending_dma_cpu();
         const size_t H_BYTES = (size_t)NemoChonkConfig::H * 2ull;
         bool all_greedy = true;
         uint32_t bat_topk = 0u;
@@ -1470,27 +1558,49 @@ public:
         std::memcpy(s_mtp_h_tmp_.cpu_ptr, s_mtp_h_out_.cpu_ptr, (size_t)n_slots * H_BYTES);
 
         uint32_t sub1_idx[MAX_SLOTS], sub1_slots[MAX_SLOTS], n1 = 0u;
-        for (uint32_t i = 0; i < n_slots; ++i) {
-            auto& kv = kv_[slots[i]];
-            if (all_greedy) {
-                const Top2ConfHost t = ((const Top2ConfHost*)s_top2_out_.cpu_ptr)[i];
-                draft_toks[i][0] = t.id1;
-                p1_arr[i] = t.p1;
-            } else if (kv.sp.temperature <= 1e-6f) {
-                build_dist_from_gpu(i, kv.sp, q_dists[i][0]);
-                draft_toks[i][0] = q_dists[i][0].ids[0];
-                p1_arr[i] = 0.85f;
-            } else {
-                build_dist_from_gpu(i, kv.sp, q_dists[i][0]);
-                int32_t dt = q_dists[i][0].sample(kv.rng);
-                draft_toks[i][0] = dt;
-                p1_arr[i] = q_dists[i][0].prob_of(dt);
+        if (!all_greedy && use_par_sample_r10_ && n_slots >= 8u) {
+            const uint32_t nw = std::min<uint32_t>(8u, n_slots);
+            auto* q_p = &q_dists[0][0];
+            auto* d_p = &draft_toks[0][0];
+            float* p1_p = p1_arr;
+            dispatch_apply(nw, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t wid) {
+                std::vector<std::pair<float, int32_t>> lscratch;
+                lscratch.reserve(512);
+                for (uint32_t i = (uint32_t)wid; i < n_slots; i += nw) {
+                    auto& kv = kv_[slots[i]];
+                    SparseDist& qd = q_p[i * 4u + 0u];
+                    build_dist_from_gpu_ts(i, kv.sp, qd, lscratch);
+                    if (kv.sp.temperature <= 1e-6f) {
+                        d_p[i * 4u + 0u] = qd.ids[0];
+                        p1_p[i] = 0.85f;
+                    } else {
+                        int32_t dt = qd.sample(kv.rng);
+                        d_p[i * 4u + 0u] = dt;
+                        p1_p[i] = qd.prob_of(dt);
+                    }
+                }
+            });
+        } else {
+            for (uint32_t i = 0; i < n_slots; ++i) {
+                auto& kv = kv_[slots[i]];
+                if (all_greedy) {
+                    const Top2ConfHost t = ((const Top2ConfHost*)s_top2_out_.cpu_ptr)[i];
+                    draft_toks[i][0] = t.id1;
+                    p1_arr[i] = t.p1;
+                } else if (kv.sp.temperature <= 1e-6f) {
+                    build_dist_from_gpu(i, kv.sp, q_dists[i][0]);
+                    draft_toks[i][0] = q_dists[i][0].ids[0];
+                    p1_arr[i] = 0.85f;
+                } else {
+                    build_dist_from_gpu(i, kv.sp, q_dists[i][0]);
+                    int32_t dt = q_dists[i][0].sample(kv.rng);
+                    draft_toks[i][0] = dt;
+                    p1_arr[i] = q_dists[i][0].prob_of(dt);
+                }
             }
         }
-        double ms_s0_b = (now_s() - t_d0) * 1000.0;
-        if (batch_cycles_ >= 2 && ms_s0_b > 0.3 && ms_s0_b < 8.0) {
-            t_bdraft_ema_ = 0.85 * t_bdraft_ema_ + 0.15 * ms_s0_b;
-        }
+        // Measure true per-step draft cost on Step 1 (excludes Step 0's one-time mtp_kv_refresh!)
+        double t_s1_0 = 0.0;
 
         // Move 37 R6 Heterogeneous Per-Stream Marginal-Gain Bayes Packing (HETERO_BATCH=1)
         // vs R5 Fixed-Threshold Fallback (HETERO_BATCH=0 for A/B control!)
@@ -1573,6 +1683,7 @@ public:
         // Step 1: ONLY confident slots within marginal-gain / budget packing continue to k_i >= 2!
         uint32_t sub2_idx[MAX_SLOTS], sub2_slots[MAX_SLOTS], n2 = 0u;
         if (n1 > 0u) {
+            t_s1_0 = now_s();
             for (uint32_t j = 0; j < n1; ++j) {
                 uint32_t oi = sub1_idx[j];
                 ((int32_t*)s_mtp_toks_.cpu_ptr)[j] = draft_toks[oi][0];
@@ -1593,30 +1704,71 @@ public:
             mm_enc_end(ctx_);
             mm_cmd_submit_and_wait(ctx_, nullptr);
 
-            for (uint32_t j = 0; j < n1; ++j) {
-                uint32_t oi = sub1_idx[j];
-                auto& kv = kv_[slots[oi]];
-                std::memcpy((uint8_t*)s_mtp_h_tmp_.cpu_ptr + (size_t)oi * H_BYTES,
-                            (const uint8_t*)s_mtp_h_out_.cpu_ptr + (size_t)j * H_BYTES, H_BYTES);
-                if (all_greedy) {
-                    const Top2ConfHost t = ((const Top2ConfHost*)s_top2_out_.cpu_ptr)[j];
-                    draft_toks[oi][1] = t.id1;
-                    p2_arr[oi] = t.p1;
-                } else if (kv.sp.temperature <= 1e-6f) {
-                    build_dist_from_gpu(j, kv.sp, q_dists[oi][1]);
-                    draft_toks[oi][1] = q_dists[oi][1].ids[0];
-                    p2_arr[oi] = 0.80f;
-                } else {
-                    build_dist_from_gpu(j, kv.sp, q_dists[oi][1]);
-                    int32_t dt = q_dists[oi][1].sample(kv.rng);
-                    draft_toks[oi][1] = dt;
-                    p2_arr[oi] = q_dists[oi][1].prob_of(dt);
+            if (!all_greedy && use_par_sample_r10_ && n1 >= 8u) {
+                const uint32_t nw = std::min<uint32_t>(8u, n1);
+                const uint32_t* s1_p = sub1_idx;
+                auto* q_p = &q_dists[0][0];
+                auto* d_p = &draft_toks[0][0];
+                float* p2_p = p2_arr;
+                dispatch_apply(nw, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t wid) {
+                    std::vector<std::pair<float, int32_t>> lscratch;
+                    lscratch.reserve(512);
+                    for (uint32_t j = (uint32_t)wid; j < n1; j += nw) {
+                        uint32_t oi = s1_p[j];
+                        auto& kv = kv_[slots[oi]];
+                        std::memcpy((uint8_t*)s_mtp_h_tmp_.cpu_ptr + (size_t)oi * H_BYTES,
+                                    (const uint8_t*)s_mtp_h_out_.cpu_ptr + (size_t)j * H_BYTES, H_BYTES);
+                        SparseDist& qd = q_p[oi * 4u + 1u];
+                        build_dist_from_gpu_ts(j, kv.sp, qd, lscratch);
+                        if (kv.sp.temperature <= 1e-6f) {
+                            d_p[oi * 4u + 1u] = qd.ids[0];
+                            p2_p[oi] = 0.80f;
+                        } else {
+                            int32_t dt = qd.sample(kv.rng);
+                            d_p[oi * 4u + 1u] = dt;
+                            p2_p[oi] = qd.prob_of(dt);
+                        }
+                    }
+                });
+                for (uint32_t j = 0; j < n1; ++j) {
+                    uint32_t oi = sub1_idx[j];
+                    slot_k[oi] = 2;
+                    e_tot_cur += g1_arr[oi] * eff_acc_p(oi, p2_arr[oi]);
+                    cur_btot += 1u;
                 }
-                slot_k[oi] = 2;
-                e_tot_cur += g1_arr[oi] * eff_acc_p(oi, p2_arr[oi]);
-                cur_btot += 1u;
+            } else {
+                for (uint32_t j = 0; j < n1; ++j) {
+                    uint32_t oi = sub1_idx[j];
+                    auto& kv = kv_[slots[oi]];
+                    std::memcpy((uint8_t*)s_mtp_h_tmp_.cpu_ptr + (size_t)oi * H_BYTES,
+                                (const uint8_t*)s_mtp_h_out_.cpu_ptr + (size_t)j * H_BYTES, H_BYTES);
+                    if (all_greedy) {
+                        const Top2ConfHost t = ((const Top2ConfHost*)s_top2_out_.cpu_ptr)[j];
+                        draft_toks[oi][1] = t.id1;
+                        p2_arr[oi] = t.p1;
+                    } else if (kv.sp.temperature <= 1e-6f) {
+                        build_dist_from_gpu(j, kv.sp, q_dists[oi][1]);
+                        draft_toks[oi][1] = q_dists[oi][1].ids[0];
+                        p2_arr[oi] = 0.80f;
+                    } else {
+                        build_dist_from_gpu(j, kv.sp, q_dists[oi][1]);
+                        int32_t dt = q_dists[oi][1].sample(kv.rng);
+                        draft_toks[oi][1] = dt;
+                        p2_arr[oi] = q_dists[oi][1].prob_of(dt);
+                    }
+                    slot_k[oi] = 2;
+                    e_tot_cur += g1_arr[oi] * eff_acc_p(oi, p2_arr[oi]);
+                    cur_btot += 1u;
+                }
             }
 
+            if (batch_cycles_ >= 2 && n1 >= 2u) {
+                double ms_s1 = (now_s() - t_s1_0) * 1000.0;
+                double norm_d = ms_s1 / (0.55 + 0.45 * (double)n1 / (double)n_slots);
+                if (norm_d > 0.3 && norm_d < 10.0) {
+                    t_bdraft_ema_ = 0.85 * t_bdraft_ema_ + 0.15 * norm_d;
+                }
+            }
             if (hetero_batch_) {
                 double pred_g3[MAX_SLOTS];
                 uint32_t order2[MAX_SLOTS];
@@ -1689,19 +1841,39 @@ public:
             mm_enc_end(ctx_);
             mm_cmd_submit_and_wait(ctx_, nullptr);
 
-            for (uint32_t j = 0; j < n2; ++j) {
-                uint32_t oi = sub2_idx[j];
-                auto& kv = kv_[slots[oi]];
-                if (all_greedy) {
-                    draft_toks[oi][2] = ((const int32_t*)s_mtp_draft_ids_.cpu_ptr)[j];
-                } else if (kv.sp.temperature <= 1e-6f) {
-                    build_dist_from_gpu(j, kv.sp, q_dists[oi][2]);
-                    draft_toks[oi][2] = q_dists[oi][2].ids[0];
-                } else {
-                    build_dist_from_gpu(j, kv.sp, q_dists[oi][2]);
-                    draft_toks[oi][2] = q_dists[oi][2].sample(kv.rng);
+            if (!all_greedy && use_par_sample_r10_ && n2 >= 8u) {
+                const uint32_t nw = std::min<uint32_t>(8u, n2);
+                const uint32_t* s2_p = sub2_idx;
+                auto* q_p = &q_dists[0][0];
+                auto* d_p = &draft_toks[0][0];
+                int* sk_p = slot_k;
+                dispatch_apply(nw, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t wid) {
+                    std::vector<std::pair<float, int32_t>> lscratch;
+                    lscratch.reserve(512);
+                    for (uint32_t j = (uint32_t)wid; j < n2; j += nw) {
+                        uint32_t oi = s2_p[j];
+                        auto& kv = kv_[slots[oi]];
+                        SparseDist& qd = q_p[oi * 4u + 2u];
+                        build_dist_from_gpu_ts(j, kv.sp, qd, lscratch);
+                        d_p[oi * 4u + 2u] = (kv.sp.temperature <= 1e-6f) ? qd.ids[0] : qd.sample(kv.rng);
+                        sk_p[oi] = 3;
+                    }
+                });
+            } else {
+                for (uint32_t j = 0; j < n2; ++j) {
+                    uint32_t oi = sub2_idx[j];
+                    auto& kv = kv_[slots[oi]];
+                    if (all_greedy) {
+                        draft_toks[oi][2] = ((const int32_t*)s_mtp_draft_ids_.cpu_ptr)[j];
+                    } else if (kv.sp.temperature <= 1e-6f) {
+                        build_dist_from_gpu(j, kv.sp, q_dists[oi][2]);
+                        draft_toks[oi][2] = q_dists[oi][2].ids[0];
+                    } else {
+                        build_dist_from_gpu(j, kv.sp, q_dists[oi][2]);
+                        draft_toks[oi][2] = q_dists[oi][2].sample(kv.rng);
+                    }
+                    slot_k[oi] = 3;
                 }
-                slot_k[oi] = 3;
             }
         }
         mtp_stats_.draft_ms += (now_s() - t_d0) * 1000.0;
@@ -1728,7 +1900,7 @@ public:
         }
 
         const int32_t* tgt = (const int32_t*)s_out_tok_.cpu_ptr;
-        for (uint32_t i = 0; i < n_slots; ++i) {
+        auto finish_one_slot = [&](uint32_t i, std::vector<std::pair<float, int32_t>>& lscratch, uint32_t& out_acc) {
             uint32_t s = slots[i];
             auto& kv = kv_[s];
             uint32_t row_base = row_offs[i];
@@ -1740,19 +1912,19 @@ public:
                 for (int d = 0; d < K_i; ++d) {
                     int32_t pred = (all_greedy || bat_topk > 0u) ? tgt[row_base + (uint32_t)d] : 0;
                     if (!all_greedy && bat_topk == 0u) {
-                        SparseDist pd; build_dist_from_gpu(row_base + (uint32_t)d, kv.sp, pd);
+                        SparseDist pd; build_dist_from_gpu_ts(row_base + (uint32_t)d, kv.sp, pd, lscratch);
                         pred = pd.ids[0];
                     }
                     if (pred == draft_toks[i][d]) dst[n_acc++] = draft_toks[i][d];
                     else break;
                 }
                 if (all_greedy || bat_topk > 0u) bonus = tgt[row_base + (uint32_t)n_acc];
-                else { SparseDist pd; build_dist_from_gpu(row_base + (uint32_t)n_acc, kv.sp, pd); bonus = pd.ids[0]; }
+                else { SparseDist pd; build_dist_from_gpu_ts(row_base + (uint32_t)n_acc, kv.sp, pd, lscratch); bonus = pd.ids[0]; }
             } else {
                 SparseDist p_dist;
                 bool rejected = false;
                 for (int d = 0; d < K_i; ++d) {
-                    build_dist_from_gpu(row_base + (uint32_t)d, kv.sp, p_dist);
+                    build_dist_from_gpu_ts(row_base + (uint32_t)d, kv.sp, p_dist, lscratch);
                     int32_t x = draft_toks[i][d];
                     float px = p_dist.prob_of(x);
                     float qx = q_dists[i][d].prob_of(x);
@@ -1766,7 +1938,7 @@ public:
                     }
                 }
                 if (!rejected) {
-                    build_dist_from_gpu(row_base + (uint32_t)K_i, kv.sp, p_dist);
+                    build_dist_from_gpu_ts(row_base + (uint32_t)K_i, kv.sp, p_dist, lscratch);
                     bonus = p_dist.sample(kv.rng);
                 }
             }
@@ -1796,9 +1968,33 @@ public:
                 kv.gdp[l].cur = (kv.gdp[l].cur + (int)keep_m) % kv.gdp[l].ring_slots;
             }
             kv.pending_gdp_replay = 0u;
-            mtp_stats_.proposed += (uint64_t)K_i;
-            mtp_stats_.accepted += (uint64_t)n_acc;
-            mtp_stats_.emitted  += keep_m;
+            out_acc = (uint32_t)n_acc;
+        };
+        if (!all_greedy && use_par_sample_r10_ && n_slots >= 8u) {
+            uint32_t acc_arr[MAX_SLOTS];
+            uint32_t* acc_p = acc_arr;
+            auto* fn_p = &finish_one_slot;
+            const uint32_t nw = std::min<uint32_t>(8u, n_slots);
+            dispatch_apply(nw, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t wid) {
+                std::vector<std::pair<float, int32_t>> lscratch;
+                lscratch.reserve(512);
+                for (uint32_t i = (uint32_t)wid; i < n_slots; i += nw) {
+                    (*fn_p)(i, lscratch, acc_p[i]);
+                }
+            });
+            for (uint32_t i = 0; i < n_slots; ++i) {
+                mtp_stats_.proposed += (uint64_t)slot_k[i];
+                mtp_stats_.accepted += (uint64_t)acc_arr[i];
+                mtp_stats_.emitted  += (uint64_t)out_cnt[i];
+            }
+        } else {
+            for (uint32_t i = 0; i < n_slots; ++i) {
+                uint32_t na = 0u;
+                finish_one_slot(i, sample_scratch_, na);
+                mtp_stats_.proposed += (uint64_t)slot_k[i];
+                mtp_stats_.accepted += (uint64_t)na;
+                mtp_stats_.emitted  += (uint64_t)out_cnt[i];
+            }
         }
         mtp_stats_.cycles++;
     }
@@ -1841,6 +2037,7 @@ public:
         // 1. Batched K-step MTP Drafting across all active slots (Single-CB for greedy!)
         int32_t draft_toks[MAX_SLOTS][4];
         SparseDist q_dists[MAX_SLOTS][4];
+        wait_pending_dma_cpu();
         double t_d0 = now_s();
         for (uint32_t i = 0; i < n_slots; ++i) {
             ((int32_t*)s_mtp_toks_.cpu_ptr)[i] = anchors[i];
@@ -2194,6 +2391,276 @@ public:
                moe_w1_bk128, moe_w1_r6, moe_w2_r4, moe_w2_contig_r6, moe_w2_bn128_r6, (moe_w1_bk128+moe_w2_r4)*28, (moe_w1_r6+moe_w2_bn128_r6)*28);
     }
 
+    // ---- Move 37 R10 Targeted Hotspot Profiler (Prefill 4K, lm_head B=32..256, DSA ragged c64, c64 T=0.0 vs T=0.6) ----
+    void profile_r10_hotspots() {
+        auto time_fn = [&](auto&& fn, int reps = 3) -> double {
+            double best = 1e9;
+            for (int r = 0; r < reps; ++r) {
+                MMCommitTiming tm{};
+                mm_cmd_begin(ctx_); mm_enc_begin(ctx_);
+                fn();
+                mm_enc_end(ctx_); mm_cmd_submit_and_wait(ctx_, &tm);
+                double ms = (double)(tm.gpu_end_ns - tm.gpu_start_ns) * 1e-6;
+                if (ms < best) best = ms;
+            }
+            return best;
+        };
+        const auto& b_gdp = w_.blocks[0];
+        const auto& b_dsa = w_.blocks[3];
+        printf("\n=== R10 Hotspot Profile 1: Prefill B=4096 Sub-Kernel Breakdown ===\n");
+        const uint32_t PB = 4096u;
+        double t_wqkvg = time_fn([&]() { encode_bf16_linear(s_norm_attn_.gpu_addr, b_gdp.gdp.wqkvg.gpu_addr, s_gdp_qkvg_.gpu_addr, PB, NemoChonkConfig::GDP_QKVG_DIM, NemoChonkConfig::H, 0u); });
+        double t_gdp_wo = time_fn([&]() { encode_bf16_linear(s_gdp_y_.gpu_addr, b_gdp.gdp.wo.gpu_addr, s_attn_out_.gpu_addr, PB, NemoChonkConfig::H, NemoChonkConfig::GDP_OUT_DIM, 0u); });
+        uint32_t n_ch = (PB + 15u) >> 4;
+        struct { uint32_t B, H, DK, DV, cur_slot, ring_slots, snap_tok, snap_slot, n_chunks; float q_scale; } wp{
+            PB, NemoChonkConfig::GDP_HEADS, NemoChonkConfig::GDP_HK, NemoChonkConfig::GDP_HV,
+            0u, (uint32_t)GdpLayerState::RING_SLOTS, 0u, (uint32_t)(GdpLayerState::RING_SLOTS - 1), n_ch, 1.0f / std::sqrt(128.0f)
+        };
+        double t_wy_prep = time_fn([&]() {
+            bind_and_dispatch(pso_gdp_wy48_prep_r7_,
+                              {s_gdp_qkv_c_.gpu_addr, s_gdp_db_.gpu_addr, b_gdp.gdp.A_log.gpu_addr, b_gdp.gdp.dt_bias.gpu_addr,
+                               s_gdp_wy_w_.gpu_addr, s_gdp_wy_u_.gpu_addr, s_gdp_wy_kend_.gpu_addr,
+                               s_gdp_wy_qdec_.gpu_addr, s_gdp_wy_mqk_.gpu_addr, s_gdp_wy_gend_.gpu_addr},
+                              &wp, sizeof(wp), n_ch, NemoChonkConfig::GDP_HEADS, 1, 128);
+        });
+        double t_wy_scan = time_fn([&]() {
+            bind_and_dispatch(pso_gdp_wy48_scan_r8_dv16_,
+                              {s_gdp_wy_w_.gpu_addr, s_gdp_wy_u_.gpu_addr, s_gdp_wy_kend_.gpu_addr,
+                               s_gdp_wy_qdec_.gpu_addr, s_gdp_wy_mqk_.gpu_addr, s_gdp_wy_gend_.gpu_addr,
+                               kv_[0].gdp[0].state_ring.gpu_addr, s_gdp_y_.gpu_addr},
+                              &wp, sizeof(wp), NemoChonkConfig::GDP_HV / 16u, NemoChonkConfig::GDP_HEADS, 1, 128);
+        });
+        double t_gdp_tot = time_fn([&]() { encode_gdp_attn(b_gdp.gdp, kv_[0].gdp[0], PB, false); });
+        double t_dsa_tot = time_fn([&]() { encode_dsa_attn(b_dsa.dsa, kv_[0].dsa[0], PB, 0u); });
+        double t_dsa_16k = time_fn([&]() { encode_dsa_attn(b_dsa.dsa, kv_[0].dsa[0], PB, 12288u); });
+        double t_dsa_sdpa_0 = time_fn([&]() {
+            struct { uint32_t B, start_pos, sparse_len, qkv_stride; float scale; } ap{PB, 0u, 2048u, NemoChonkConfig::DSA_QKV_DIM, 1.0f / 16.0f};
+            bind_and_dispatch(pso_dsa_pf_reg_, {s_dsa_qkv_.gpu_addr, kv_[0].dsa[0].k_cache.gpu_addr, kv_[0].dsa[0].v_cache.gpu_addr, s_idx_sel_.gpu_addr, s_dsa_o_.gpu_addr}, &ap, sizeof(ap), PB, 1, 1, 64);
+        });
+        double t_dsa_sdpa_dense = time_fn([&]() {
+            struct { uint32_t B, start_pos, sparse_len, qkv_stride; float scale; } ap{2048u, 0u, 0u, NemoChonkConfig::DSA_QKV_DIM, 1.0f / 16.0f};
+            bind_and_dispatch(pso_dsa_pf_reg_, {s_dsa_qkv_.gpu_addr, kv_[0].dsa[0].k_cache.gpu_addr, kv_[0].dsa[0].v_cache.gpu_addr, s_idx_sel_.gpu_addr, s_dsa_o_.gpu_addr}, &ap, sizeof(ap), 2048u, 1, 1, 64);
+        });
+        double t_idx_sc_16k = time_fn([&]() {
+            struct { uint32_t B, start_pos, total_len, _pad; } sp{PB, 12288u, 16384u, 0u};
+            bind_and_dispatch(pso_idx_score_nax_, {s_idx_q_.gpu_addr, kv_[0].dsa[0].idx_k_cache.gpu_addr, s_idx_w_.gpu_addr, s_idx_scores_.gpu_addr}, &sp, sizeof(sp), (16384u+63u)>>6, (PB+31u)>>5, 1, 128);
+        });
+        double t_idx_tk_16k = time_fn([&]() {
+            struct { uint32_t B, start_pos, total_len, topk; } tp{PB, 12288u, 16384u, 2048u};
+            bind_and_dispatch(pso_idx_topk_, {s_idx_scores_.gpu_addr, s_idx_sel_.gpu_addr}, &tp, sizeof(tp), PB, 1, 1, 256);
+        });
+        double t_dense = time_fn([&]() { encode_dense_ffn(b_gdp.dense, PB); });
+        double t_moe_tot = time_fn([&]() { encode_moe(b_dsa.moe, PB); });
+        double t_moe_gemm = time_fn([&]() {
+            encode_bf16_linear(s_norm_sc_.gpu_addr, b_dsa.moe.gate_w.gpu_addr, s_router_lg_.gpu_addr, PB, 512u, 3072u, 1u);
+            encode_bf16_linear(s_norm_sc_.gpu_addr, b_dsa.moe.down_proj.gpu_addr, s_lat_in_.gpu_addr, PB, 768u, 3072u, 0u);
+            encode_bf16_linear(s_norm_ffn_.gpu_addr, b_dsa.moe.sh_w1.gpu_addr, s_sh_h_.gpu_addr, PB, 4096u, 3072u, 2u);
+            mm_enc_barrier(ctx_);
+            encode_bf16_linear(s_sh_h_.gpu_addr, b_dsa.moe.sh_w2.gpu_addr, s_sh_out_.gpu_addr, PB, 3072u, 4096u, 0u);
+            encode_bf16_linear(s_lat_out_.gpu_addr, b_dsa.moe.up_proj.gpu_addr, s_routed_out_.gpu_addr, PB, 3072u, 768u, 0u);
+        });
+        double t_moe_w1_r9 = time_fn([&]() {
+            struct { uint32_t top_k, N, K; float clamp_scale; } gp{10u, 4096u, 768u, 16.0f};
+            bind_and_dispatch_indirect(pso_moe_w1_r9_m64_, {s_lat_in_.gpu_addr, s_moe_offs_.gpu_addr, s_moe_sorted_.gpu_addr, s_moe_tiles_.gpu_addr, b_dsa.moe.exp_w1_w.gpu_addr, b_dsa.moe.exp_w1_s.gpu_addr, s_moe_mid_.gpu_addr}, &gp, sizeof(gp), s_moe_ind_w1_.gpu_addr, 128u);
+        });
+        double t_moe_w2_r9 = time_fn([&]() {
+            struct { uint32_t top_k, N, K; float clamp_scale; } dp{10u, 768u, 4096u, 16.0f};
+            bind_and_dispatch_indirect(pso_moe_w2_r9_m64_, {s_moe_mid_.gpu_addr, s_moe_offs_.gpu_addr, s_moe_tiles_.gpu_addr, b_dsa.moe.exp_w2_w.gpu_addr, b_dsa.moe.exp_w2_s.gpu_addr, s_moe_out_.gpu_addr}, &dp, sizeof(dp), s_moe_ind_w2_.gpu_addr, 128u);
+        });
+        double t_wr = time_fn([&]() { encode_wide_wr(b_gdp.attn_conn, b_gdp.attn_conn, b_gdp.attn_norm.gpu_addr, PB, true, true, true, b_dsa.moe.sc_read_logit.gpu_addr, b_dsa.moe.sc_pre_norm.gpu_addr); });
+        printf("  GDP x32  : tot=%.1f ms (%.2f/L) | wqkvg=%.2f wo=%.2f wy_prep=%.2f wy_scan=%.2f\n", t_gdp_tot*32, t_gdp_tot, t_wqkvg, t_gdp_wo, t_wy_prep, t_wy_scan);
+        printf("  DSA x8   : tot@4K=%.1f (%.2f/L) tot@16K=%.1f (%.2f/L) | sdpa_sp4K=%.2f sdpa_d2K=%.2f idx_sc16K=%.2f idx_tk16K=%.2f\n",
+               t_dsa_tot*8, t_dsa_tot, t_dsa_16k*8, t_dsa_16k, t_dsa_sdpa_0, t_dsa_sdpa_dense, t_idx_sc_16k, t_idx_tk_16k);
+        printf("  Dense x4 : tot=%.1f ms (%.2f/L) | WideRes x72: %.1f ms (%.3f/call)\n", t_dense*4, t_dense, t_wr*72, t_wr);
+        printf("  MoE x28  : tot=%.1f ms (%.2f/L) | bf16_gemms=%.2f w1_r9=%.2f w2_r9=%.2f\n", t_moe_tot*28, t_moe_tot, t_moe_gemm, t_moe_w1_r9, t_moe_w2_r9);
+
+        printf("\n=== R10 Hotspot Profile 2: Target lm_head & Filter-Cands Scaling (B=32..256) ===\n");
+        for (uint32_t bh : {32u, 64u, 96u, 128u, 160u, 192u, 256u}) {
+            double t_hd = time_fn([&]() { encode_bf16_linear(s_final_h_.gpu_addr, w_.output_weight.gpu_addr, s_logits_.gpu_addr, bh, NemoChonkConfig::VOCAB_SIZE, NemoChonkConfig::H, 1u); });
+            double t_am = time_fn([&]() { encode_argmax(s_logits_.gpu_addr, s_out_tok_.gpu_addr, bh); });
+            double t_fc = time_fn([&]() { encode_filter_candidates(s_logits_.gpu_addr, bh, 10.85f); });
+            double t_tk = time_fn([&]() { encode_topk_dyn(s_logits_.gpu_addr, bh, 64u); });
+            printf("  B=%3u: lm_head=%.2f ms | argmax=%.2f ms | filter_cands(10.85)=%.2f ms | topk64=%.2f ms\n", bh, t_hd, t_am, t_fc, t_tk);
+        }
+
+        printf("\n=== R10 Hotspot Profile 3: DSA Ragged SDPA at c64 (k=3, seq=512 & seq=2048) ===\n");
+        for (uint32_t s = 0; s < 64u; ++s) ensure_slot_allocated(s, 4096u, false);
+        mm_residency_commit(ctx_);
+        uint32_t slots64[64];
+        for (uint32_t s = 0; s < 64u; ++s) slots64[s] = s;
+        for (uint32_t slen : {256u, 1024u, 2048u}) {
+            for (uint32_t s = 0; s < 64u; ++s) kv_[s].seq_len = slen;
+            double t_sdpa = time_fn([&]() {
+                uint32_t roffs[64], rlens[64];
+                for (uint32_t i = 0; i < 64u; ++i) { roffs[i] = i * 3u; rlens[i] = 3u; }
+                encode_dsa_attn_batch_ragged(b_dsa.dsa, 0, slots64, 64u, roffs, rlens, 192u);
+            });
+            double t_sdpa_only = time_fn([&]() {
+                uint64_t desc_a = s_rag_dsa_desc_.gpu_addr;
+                struct { uint32_t n_slots, max_row_len, qkv_stride, topk; float eps, w_scale, sdpa_scale; uint32_t pad; } drp{
+                    64u, 3u, NemoChonkConfig::DSA_QKV_DIM, NemoChonkConfig::DSA_TOPK,
+                    NemoChonkConfig::IDX_NORM_EPS, 1.0f / std::sqrt(512.0f), 1.0f / 16.0f, 0u
+                };
+                bind_and_dispatch(pso_dsa_sdpa_rag_r8_, {s_dsa_qkv_.gpu_addr, s_idx_sel_.gpu_addr, s_dsa_o_.gpu_addr, desc_a}, &drp, sizeof(drp), 16u, 3u, 64u, 128);
+            });
+            printf("  c64 k=3 seq=%4u: dsa_layer=%.2f ms (x8=%.1f ms) | sdpa_rag_only=%.2f ms (x8=%.1f ms)\n",
+                   slen, t_sdpa, t_sdpa*8, t_sdpa_only, t_sdpa_only*8);
+        }
+        fflush(stdout);
+    }
+
+    void bench_r10_ab_suite(const std::vector<int32_t>& prompt) {
+        auto time_fn = [&](auto&& fn, int reps = 3) -> double {
+            double best = 1e9;
+            for (int r = 0; r < reps; ++r) {
+                MMCommitTiming tm{};
+                mm_cmd_begin(ctx_); mm_enc_begin(ctx_);
+                fn();
+                mm_enc_end(ctx_); mm_cmd_submit_and_wait(ctx_, &tm);
+                double ms = (double)(tm.gpu_end_ns - tm.gpu_start_ns) * 1e-6;
+                if (ms < best) best = ms;
+            }
+            return best;
+        };
+        // 1. Target lm_head A/B (R9 vs R10 m128) + exact argmax parity!
+        for (uint32_t bh : {64u, 96u, 128u, 160u, 192u, 256u}) {
+            use_lmhead_r10_ = false;
+            double t0 = time_fn([&]() {
+                encode_bf16_linear(s_final_h_.gpu_addr, w_.output_weight.gpu_addr, s_logits_.gpu_addr, bh, NemoChonkConfig::VOCAB_SIZE, NemoChonkConfig::H, 1u);
+                mm_enc_barrier(ctx_);
+                encode_argmax(s_logits_.gpu_addr, s_out_tok_.gpu_addr, bh);
+            });
+            std::vector<int32_t> ref_am((const int32_t*)s_out_tok_.cpu_ptr, (const int32_t*)s_out_tok_.cpu_ptr + bh);
+            std::vector<float> ref_lg(bh * 128u);
+            for (uint32_t b = 0; b < bh; ++b) std::memcpy(&ref_lg[b * 128u], last_logits(b), 128u * 4u);
+
+            use_lmhead_r10_ = true;
+            double t1 = time_fn([&]() {
+                encode_bf16_linear(s_final_h_.gpu_addr, w_.output_weight.gpu_addr, s_logits_.gpu_addr, bh, NemoChonkConfig::VOCAB_SIZE, NemoChonkConfig::H, 1u);
+                mm_enc_barrier(ctx_);
+                encode_argmax(s_logits_.gpu_addr, s_out_tok_.gpu_addr, bh);
+            });
+            const int32_t* got_am = (const int32_t*)s_out_tok_.cpu_ptr;
+            int eq = 0; float md = 0.0f;
+            for (uint32_t b = 0; b < bh; ++b) {
+                if (got_am[b] == ref_am[b]) eq++;
+                const float* lg = last_logits(b);
+                for (uint32_t j = 0; j < 128u; ++j) md = std::max(md, std::fabs(lg[j] - ref_lg[b * 128u + j]));
+            }
+            printf("  [lm_head B=%3u] R9=%5.2fms -> R10_m128=%5.2fms (%+5.1f%%) | md=%.5f argmax=%d/%u\n",
+                   bh, t0, t1, 100.0 * (t1 - t0) / t0, md, eq, bh);
+        }
+        use_lmhead_r10_ = true;
+
+        // 2. Shared-KV MQA-Grouped Ragged SDPA A/B (R8 vs g4 vs g16) + exact parity!
+        printf("\n--- 1b. Shared-KV MQA-Grouped Ragged SDPA A/B (c64 k=3) ---\n");
+        for (uint32_t s = 0; s < 64u; ++s) ensure_slot_allocated(s, 4096u, false);
+        mm_residency_commit(ctx_);
+        const auto& b_dsa = w_.blocks[3];
+        uint32_t slots64[64], roffs[64], rlens[64];
+        for (uint32_t s = 0; s < 64u; ++s) { slots64[s] = s; roffs[s] = s * 3u; rlens[s] = 3u; }
+        for (uint32_t slen : {256u, 1024u, 2048u}) {
+            for (uint32_t s = 0; s < 64u; ++s) kv_[s].seq_len = slen;
+            uint64_t desc_a = s_rag_dsa_desc_.gpu_addr;
+            struct { uint32_t n_slots, max_row_len, qkv_stride, topk; float eps, w_scale, sdpa_scale; uint32_t pad; } drp{
+                64u, 3u, NemoChonkConfig::DSA_QKV_DIM, NemoChonkConfig::DSA_TOPK,
+                NemoChonkConfig::IDX_NORM_EPS, 1.0f / std::sqrt(512.0f), 1.0f / 16.0f, 0u
+            };
+            // Populate descs once
+            dsa_sdpa_r10_mode_ = 0;
+            time_fn([&]() { encode_dsa_attn_batch_ragged(b_dsa.dsa, 0, slots64, 64u, roffs, rlens, 192u); }, 1);
+            double t_r8 = time_fn([&]() {
+                bind_and_dispatch(pso_dsa_sdpa_rag_r8_, {s_dsa_qkv_.gpu_addr, s_idx_sel_.gpu_addr, s_dsa_o_.gpu_addr, desc_a}, &drp, sizeof(drp), 16u, 3u, 64u, 128);
+            });
+            std::vector<uint16_t> ref_o((const uint16_t*)s_dsa_o_.cpu_ptr, (const uint16_t*)s_dsa_o_.cpu_ptr + 16u * 4096u);
+            double t_g4 = time_fn([&]() {
+                bind_and_dispatch(pso_dsa_sdpa_g4_r10_, {s_dsa_qkv_.gpu_addr, s_idx_sel_.gpu_addr, s_dsa_o_.gpu_addr, desc_a}, &drp, sizeof(drp), 4u, 3u, 64u, 128);
+            });
+            int diff_g4 = 0;
+            const uint16_t* o4 = (const uint16_t*)s_dsa_o_.cpu_ptr;
+            for (size_t i = 0; i < ref_o.size(); ++i) if (o4[i] != ref_o[i]) diff_g4++;
+            printf("  [DSA rag seq=%4u] R8=%5.2fms -> g4=%5.2fms (%+5.1f%%, d=%d) [x8: %.1f -> %.1f ms]\n",
+                   slen, t_r8, t_g4, 100.0*(t_g4-t_r8)/t_r8, diff_g4, t_r8*8, t_g4*8);
+        }
+
+        // 3. Prefill Kernels Controlled A/B (4K, 8K & 16K: wy_prep_r10 + bf16_nlt1024 + idx_topk_r10!)
+        printf("\n--- 1c. Prefill Kernels Controlled A/B (4K, 8K & 16K) ---\n");
+        std::vector<int32_t> p4k(4096), p8k(8192), p16k(16384);
+        for (uint32_t i = 0; i < 4096u; ++i) p4k[i] = prompt[i % prompt.size()];
+        for (uint32_t i = 0; i < 8192u; ++i) p8k[i] = prompt[i % prompt.size()];
+        for (uint32_t i = 0; i < 16384u; ++i) p16k[i] = prompt[i % prompt.size()];
+        auto run_pf = [&](const std::vector<int32_t>& p, int32_t& tok_out) -> double {
+            prefill(p, true); // warm
+            double best = 1e9;
+            for (int r = 0; r < 2; ++r) {
+                double t0 = now_s();
+                tok_out = prefill(p, true);
+                double dt = now_s() - t0;
+                if (dt < best) best = dt;
+            }
+            return best;
+        };
+        auto reset_pf_flags = [&]() { bf16_pf_r10_mode_ = 0; use_wy_prep_r10_ = false; use_idx_topk_r10_ = false; };
+        reset_pf_flags();
+        int32_t ref_t4 = 0, ref_t8 = 0, ref_t16 = 0;
+        double base_4k = run_pf(p4k, ref_t4);
+        double base_8k = run_pf(p8k, ref_t8);
+        double base_16k = run_pf(p16k, ref_t16);
+        printf("  [PF BASE R9      ] 4K=%7.1f (%.3fs) | 8K=%7.1f (%.3fs) | 16K=%7.1f (%.3fs)\n",
+               4096.0/base_4k, base_4k, 8192.0/base_8k, base_8k, 16384.0/base_16k, base_16k);
+        fflush(stdout);
+
+        struct PfTest { const char* name; int bf16; bool wy; bool topk; };
+        PfTest tests[] = {
+            {"+idx_topk_r10   ", 0, false, true },
+            {"+wy+bf16_nlt1k  ", 1, true,  false},
+            {"+ALL_R10_PF     ", 1, true,  true },
+        };
+        for (const auto& tc : tests) {
+            bf16_pf_r10_mode_ = tc.bf16;
+            use_wy_prep_r10_  = tc.wy;
+            use_idx_topk_r10_ = tc.topk;
+            int32_t t4 = 0, t8 = 0, t16 = 0;
+            double d4 = run_pf(p4k, t4);
+            double d8 = run_pf(p8k, t8);
+            double d16 = run_pf(p16k, t16);
+            printf("  [%s] 4K=%7.1f (%+5.2f%%,%s) | 8K=%7.1f (%+5.2f%%,%s) | 16K=%7.1f (%+5.2f%%,%s)\n",
+                   tc.name,
+                   4096.0/d4,  100.0*(base_4k  - d4 )/base_4k,  (t4  == ref_t4)  ? "OK" : "DIFF!",
+                   8192.0/d8,  100.0*(base_8k  - d8 )/base_8k,  (t8  == ref_t8)  ? "OK" : "DIFF!",
+                   16384.0/d16,100.0*(base_16k - d16)/base_16k, (t16 == ref_t16) ? "OK" : "DIFF!");
+            fflush(stdout);
+        }
+        bf16_pf_r10_mode_ = 1; use_wy_prep_r10_ = true; use_idx_topk_r10_ = true;
+    }
+
+    uint64_t prof_cand_calls() const { return prof_cand_calls_.load(); }
+    uint64_t prof_cand_overflows() const { return prof_cand_overflows_.load(); }
+    void reset_cand_prof() { prof_cand_calls_.store(0); prof_cand_overflows_.store(0); }
+    void reset_batch_ema() {
+        batch_cycles_ = 0;
+        t_bdraft_ema_ = 1.05;
+        static constexpr double kInit[257] = {
+            12.5,12.8,13.1,13.4,13.8,14.9,16.1,17.4,18.7,19.4,20.0,20.7,21.4,22.5,23.6,24.7,
+            25.8,26.4,27.1,27.7,28.3,28.7,29.1,29.5,29.9,30.2,30.5,30.8,31.1,31.4,31.7,32.0,
+            32.3,32.7,33.1,33.5,33.9,34.3,34.7,35.1,35.5,35.8,36.1,36.5,36.8,37.1,37.4,37.7,
+            38.0,38.1,38.2,38.3,38.4,38.5,38.6,38.7,38.8,38.9,39.0,39.1,39.2,39.3,39.4,39.5,
+            39.6,39.8,40.0,40.2,40.4,40.6,40.8,41.0,41.2,41.4,41.6,41.7,41.9,42.1,42.3,42.5,
+            42.7,42.9,43.1,43.3,43.5,43.7,43.9,44.0,44.2,44.4,44.6,44.8,45.0,45.2,45.4,45.6,
+            45.8,45.9,46.1,46.2,46.4,46.5,46.6,46.8,46.9,47.1,47.2,47.3,47.5,47.6,47.8,47.9,
+            48.1,48.2,48.3,48.5,48.6,48.8,48.9,49.1,49.2,49.3,49.5,49.6,49.8,49.9,50.1,50.2,50.3,
+            50.5,50.7,50.9,51.1,51.3,51.5,51.7,51.9,52.1,52.3,52.5,52.7,52.9,53.1,53.3,53.5,
+            53.7,53.9,54.1,54.3,54.5,54.7,54.9,55.1,55.3,55.5,55.7,55.9,56.1,56.3,56.5,56.7,
+            56.9,57.1,57.3,57.5,57.7,57.9,58.1,58.3,58.5,58.7,58.9,59.1,59.3,59.5,59.7,59.9,
+            60.1,60.3,60.5,60.7,60.9,61.1,61.3,61.5,61.7,61.9,62.1,62.3,62.5,62.7,62.9,63.1,
+            63.3,63.5,63.7,63.9,64.1,64.3,64.5,64.7,64.9,65.1,65.3,65.5,65.7,65.9,66.1,66.3,
+            66.5,66.7,66.9,67.1,67.3,67.5,67.7,67.9,68.1,68.3,68.5,68.7,68.9,69.1,69.3,69.5,
+            69.7,69.9,70.1,70.3,70.5,70.7,70.9,71.1,71.3,71.5,71.7,71.9,72.1,72.3,72.5,72.7,
+            72.9,73.1,73.3,73.5,73.7,73.9,74.1,74.3,74.5,74.7,74.9,75.1,75.3,75.5,75.7,75.9
+        };
+        std::memcpy(t_ver_bt_ema_, kInit, sizeof(kInit));
+    }
+
 private:
     MMContext* ctx_ = nullptr;
     MMArgTable* at_ = nullptr;
@@ -2232,6 +2699,28 @@ private:
     uint32_t moe_3bkt_max_b_= 191u;  // Proven optimal: 3-Bucket <=191, R6 NAX >=192 (56.6ms@192 vs 102.8ms!)
     bool use_bf16_m64_r9_   = false; // A/B candidate: 4-SG BM=64 BN=32 BF16 NAX for B=33..64
     bool use_c1_pld_3bkt_   = false; // A/B candidate: 3-Bucket MoE for c1 long PLD verify (B>=48)
+    bool use_lmhead_r10_    = true;  // Move 37 R10: 8.5KiB 3-TG 4-SG BM=128 BN=32 BK=128 BF16 Target lm_head (B=33..256!)
+    bool use_filter_r10_    = true;  // Move 37 R10: Zero-contention TG-compacted filter_cand_extract_r10 (max_cand=8192, 0 MB RSS!)
+    bool use_par_sample_r10_= true;  // Move 37 R10: 8-thread parallel T>0 Leviathan-Chen sampling & verify on P-cores!
+    int  dsa_sdpa_r10_mode_ = 1;     // Move 37 R10: 0=r8 1-head/TG, 1=g4 (4Q/TG 4x KV reuse, -55..-73%, bit-exact d=0!)
+    int  bf16_pf_r10_mode_  = 1;     // Move 37 R10: 0=R9, 1=4SG 128x64 for N<1024 (+0.23..0.40%, EXACT!)
+    bool use_wy_prep_r10_   = true;  // Move 37 R10: Block-16x16 parallel WY-48 prep + K=32 NAX (+3.80% @ 4K & 16K, EXACT!)
+    bool use_idx_topk_r10_  = true;  // Move 37 R10: 3-pass 11-bit exact radix DSA indexer top-2048 (3x less DRAM @ 8K/16K!)
+    uint64_t pending_dma_ticket_ = 0;
+
+    void wait_pending_dma_gpu() {
+        if (pending_dma_ticket_) {
+            mm_cmd_queue_wait_event(ctx_, pending_dma_ticket_);
+            pending_dma_ticket_ = 0;
+        }
+    }
+    void wait_pending_dma_cpu() {
+        if (pending_dma_ticket_) {
+            mm_cmd_wait_event(ctx_, pending_dma_ticket_);
+            pending_dma_ticket_ = 0;
+        }
+    }
+
     struct PendingSnap {
         bool valid = false;
         uint32_t slot = 0;
@@ -2239,12 +2728,22 @@ private:
         uint32_t save_pt = 0;
         int gdp_snap_slot = -1;
         size_t h_off = 0;
+        uint16_t h_copy[NemoChonkConfig::H]{};
     } pend_snap_;
     struct PendingPld {
         bool valid = false;
         uint32_t slot = 0;
         std::vector<int32_t> tokens;
-    } pend_pld_, pend_exact_;
+    } pend_pld_;
+    struct PendingExact {
+        bool valid = false;
+        uint32_t slot = 0;
+        std::vector<int32_t> tokens;
+        bool is_greedy = false;
+        int t0_gdp_slot = 0;
+        int32_t t0_tok = -1;
+        uint16_t t0_h_copy[NemoChonkConfig::H]{};
+    } pend_exact_;
     uint64_t batch_cycles_  = 0;
     double t_bdraft_ema_    = 1.05;
     double t_ver_bt_ema_[257] = {
@@ -2274,6 +2773,9 @@ private:
     double t_ver_ema_[8] = {12.5, 12.8, 13.5, 14.1, 14.7, 15.5, 16.4, 17.3};
     uint32_t last_topk_k_ = 0u;
     uint32_t last_topk_stride_ = 0u;
+    uint32_t last_cand_cap_ = 512u;
+    std::atomic<uint64_t> prof_cand_calls_{0u};
+    std::atomic<uint64_t> prof_cand_overflows_{0u};
 
     MMPipeline *pso_first_touch_=nullptr, *pso_embed_wide_=nullptr, *pso_wide_wr_=nullptr,
                *pso_rms_=nullptr, *pso_rms_res_=nullptr, *pso_rms_res2_=nullptr, *pso_mtp_cat_=nullptr,
@@ -2316,7 +2818,10 @@ private:
                *pso_bf16_m16_bn32_r8_=nullptr, *pso_bf16_m32_bn32_r8_=nullptr, *pso_bf16_m64_bn32_r8_=nullptr,
                *pso_gdp_conv_rag_r8_=nullptr, *pso_gdp_delta_rag_r8_=nullptr,
                *pso_dsa_kvw_rag_r8_=nullptr, *pso_dsa_sdpa_rag_r8_=nullptr,
-               *pso_gdp_wy48_scan_r8_dv16_=nullptr, *pso_q4_head_nax_r9_=nullptr, *pso_moe_w1_r9_m64_=nullptr, *pso_moe_w2_r9_m64_=nullptr;
+               *pso_gdp_wy48_scan_r8_dv16_=nullptr, *pso_q4_head_nax_r9_=nullptr, *pso_moe_w1_r9_m64_=nullptr, *pso_moe_w2_r9_m64_=nullptr,
+               *pso_bf16_lmhead_m128_r10_=nullptr, *pso_filter_ext_r10_=nullptr,
+               *pso_dsa_sdpa_g4_r10_=nullptr, *pso_bf16_nax_r10_m128_n64_=nullptr,
+               *pso_gdp_wy48_prep_r10_=nullptr, *pso_idx_topk_r10_=nullptr;
 
     // Scratchpad slices (sized for MAX_CHUNK = 8192!)
     GpuSlice s_token_ids_, s_streams_, s_norm_attn_, s_norm_sc_, s_norm_ffn_;
@@ -2506,10 +3011,22 @@ private:
 
     void encode_bf16_linear(uint64_t x_addr, uint64_t w_addr, uint64_t y_addr,
                             uint32_t B, uint32_t N, uint32_t K, uint32_t out_f32 = 0u) {
+        if (use_lmhead_r10_ && out_f32 == 1u && N >= 32768u && B >= 33u && B <= 256u) {
+            struct { int32_t M, N, K; uint32_t flags; } np{(int32_t)B, (int32_t)N, (int32_t)K, out_f32};
+            bind_and_dispatch(pso_bf16_lmhead_m128_r10_, {x_addr, w_addr, y_addr}, &np, sizeof(np),
+                              (N + 31u) >> 5, (B + 127u) >> 7, 1, 128);
+            return;
+        }
         if (B >= 256u && N >= 1024u) {
             struct { int32_t M, N, K; uint32_t flags; } np{(int32_t)B, (int32_t)N, (int32_t)K, out_f32};
             bind_and_dispatch(pso_bf16_nax_128x128_, {x_addr, w_addr, y_addr}, &np, sizeof(np),
                               (N + 127u) >> 7, (B + 127u) >> 7, 1, 256);
+            return;
+        }
+        if (B >= 2048u && bf16_pf_r10_mode_ >= 1 && N >= 64u && N < 1024u) {
+            struct { int32_t M, N, K; uint32_t flags; } np{(int32_t)B, (int32_t)N, (int32_t)K, out_f32};
+            bind_and_dispatch(pso_bf16_nax_r10_m128_n64_, {x_addr, w_addr, y_addr}, &np, sizeof(np),
+                              (N + 63u) >> 6, (B + 127u) >> 7, 1, 128);
             return;
         }
         if (B >= 33u) {
@@ -2676,7 +3193,7 @@ private:
                     (uint32_t)c.cur, rs,
                     snap_tok, rs - 1u, n_chunks, 1.0f / std::sqrt(128.0f)
                 };
-                bind_and_dispatch(pso_gdp_wy48_prep_r7_,
+                bind_and_dispatch(use_wy_prep_r10_ ? pso_gdp_wy48_prep_r10_ : pso_gdp_wy48_prep_r7_,
                                   {s_gdp_qkv_c_.gpu_addr, s_gdp_db_.gpu_addr, g.A_log.gpu_addr, g.dt_bias.gpu_addr,
                                    s_gdp_wy_w_.gpu_addr, s_gdp_wy_u_.gpu_addr, s_gdp_wy_kend_.gpu_addr,
                                    s_gdp_wy_qdec_.gpu_addr, s_gdp_wy_mqk_.gpu_addr, s_gdp_wy_gend_.gpu_addr},
@@ -2867,7 +3384,8 @@ private:
             mm_enc_barrier(ctx_);
 
             struct { uint32_t B, start_pos, total_len, topk; } tp{B, start_pos, total_len, NemoChonkConfig::DSA_TOPK};
-            bind_and_dispatch(pso_idx_topk_, {s_idx_scores_.gpu_addr, s_idx_sel_.gpu_addr},
+            bind_and_dispatch((use_idx_topk_r10_ && total_len <= 65535u) ? pso_idx_topk_r10_ : pso_idx_topk_,
+                              {s_idx_scores_.gpu_addr, s_idx_sel_.gpu_addr},
                               &tp, sizeof(tp), B, 1, 1, 256);
             mm_enc_barrier(ctx_);
         }
@@ -3004,16 +3522,23 @@ private:
                 uint64_t sc_off  = (uint64_t)i * k_per_slot * (uint64_t)max_ctx_ * 4ull;
                 uint64_t sel_off = (uint64_t)i * k_per_slot * NemoChonkConfig::DSA_TOPK * sizeof(int32_t);
                 struct { uint32_t B, start_pos, total_len, topk; } tp{k_per_slot, sp, tl, NemoChonkConfig::DSA_TOPK};
-                bind_and_dispatch(pso_idx_topk_, {s_idx_scores_.gpu_addr + sc_off, s_idx_sel_.gpu_addr + sel_off},
+                bind_and_dispatch((use_idx_topk_r10_ && tl <= 65535u) ? pso_idx_topk_r10_ : pso_idx_topk_,
+                                  {s_idx_scores_.gpu_addr + sc_off, s_idx_sel_.gpu_addr + sel_off},
                                   &tp, sizeof(tp), k_per_slot, 1, 1, 256);
             }
             mm_enc_barrier(ctx_);
         }
 
         if (do_rag3d) {
-            bind_and_dispatch(pso_dsa_sdpa_rag_r8_,
-                              {s_dsa_qkv_.gpu_addr, s_idx_sel_.gpu_addr, s_dsa_o_.gpu_addr, dsa_desc_a},
-                              &drp, sizeof(drp), NemoChonkConfig::DSA_Q_HEADS, k_per_slot, n_slots, 128);
+            if (dsa_sdpa_r10_mode_ >= 1) {
+                bind_and_dispatch(pso_dsa_sdpa_g4_r10_,
+                                  {s_dsa_qkv_.gpu_addr, s_idx_sel_.gpu_addr, s_dsa_o_.gpu_addr, dsa_desc_a},
+                                  &drp, sizeof(drp), 4u, k_per_slot, n_slots, 128);
+            } else {
+                bind_and_dispatch(pso_dsa_sdpa_rag_r8_,
+                                  {s_dsa_qkv_.gpu_addr, s_idx_sel_.gpu_addr, s_dsa_o_.gpu_addr, dsa_desc_a},
+                                  &drp, sizeof(drp), NemoChonkConfig::DSA_Q_HEADS, k_per_slot, n_slots, 128);
+            }
         } else {
             for (uint32_t i = 0; i < n_slots; ++i) {
                 const auto& kv = kv_[slots[i]];
@@ -3442,20 +3967,35 @@ private:
         bind_and_dispatch(pso_argmax1_, {logits_addr, s_am_val_.gpu_addr, s_am_idx_.gpu_addr},
                           &ap, sizeof(ap), 256, B, 1, 256);
         mm_enc_barrier(ctx_);
-        struct { uint32_t B, V, n_blocks, max_cand; float margin; } fp{
-            B, NemoChonkConfig::VOCAB_SIZE, 256u, 512u, max_margin
-        };
-        bind_and_dispatch(pso_filter_max_, {s_am_val_.gpu_addr, s_cand_rmax_.gpu_addr, s_cand_cnt_.gpu_addr},
-                          &fp, sizeof(fp), B, 1, 1, 256);
-        mm_enc_barrier(ctx_);
-        bind_and_dispatch(pso_filter_ext_,
-                          {logits_addr, s_cand_rmax_.gpu_addr, s_cand_cnt_.gpu_addr, s_cand_val_.gpu_addr, s_cand_idx_.gpu_addr},
-                          &fp, sizeof(fp), 128, B, 1, 256);
+        if (use_filter_r10_) {
+            last_cand_cap_ = 16384u;
+            struct { uint32_t B, V, n_blocks, max_cand; float margin; } fp{
+                B, NemoChonkConfig::VOCAB_SIZE, 256u, 16384u, max_margin
+            };
+            bind_and_dispatch(pso_filter_max_, {s_am_val_.gpu_addr, s_cand_rmax_.gpu_addr, s_cand_cnt_.gpu_addr},
+                              &fp, sizeof(fp), B, 1, 1, 256);
+            mm_enc_barrier(ctx_);
+            bind_and_dispatch(pso_filter_ext_r10_,
+                              {logits_addr, s_cand_rmax_.gpu_addr, s_cand_cnt_.gpu_addr, s_splitk_[0].gpu_addr, s_splitk_[1].gpu_addr},
+                              &fp, sizeof(fp), 128, B, 1, 256);
+        } else {
+            last_cand_cap_ = 512u;
+            struct { uint32_t B, V, n_blocks, max_cand; float margin; } fp{
+                B, NemoChonkConfig::VOCAB_SIZE, 256u, 512u, max_margin
+            };
+            bind_and_dispatch(pso_filter_max_, {s_am_val_.gpu_addr, s_cand_rmax_.gpu_addr, s_cand_cnt_.gpu_addr},
+                              &fp, sizeof(fp), B, 1, 1, 256);
+            mm_enc_barrier(ctx_);
+            bind_and_dispatch(pso_filter_ext_,
+                              {logits_addr, s_cand_rmax_.gpu_addr, s_cand_cnt_.gpu_addr, s_cand_val_.gpu_addr, s_cand_idx_.gpu_addr},
+                              &fp, sizeof(fp), 128, B, 1, 256);
+        }
     }
 
     void encode_filter_candidates_row(uint64_t logits_addr, uint32_t dst_row, float max_margin) {
         last_topk_k_ = 0u;
         last_topk_stride_ = 0u;
+        last_cand_cap_ = 512u;
         struct { uint32_t B, V, n_blocks; } ap{1u, NemoChonkConfig::VOCAB_SIZE, 256u};
         bind_and_dispatch(pso_argmax1_, {logits_addr, s_am_val_.gpu_addr, s_am_idx_.gpu_addr},
                           &ap, sizeof(ap), 256, 1, 1, 256);
@@ -3526,7 +4066,9 @@ private:
                           &sp, sizeof(sp), 1, 1, 1, 256);
     }
 
-    void build_dist_from_gpu(uint32_t row, const SampleParams& sp, SparseDist& out) {
+    void build_dist_from_gpu_ts(uint32_t row, const SampleParams& sp, SparseDist& out,
+                                std::vector<std::pair<float, int32_t>>& scratch) {
+        prof_cand_calls_.fetch_add(1u, std::memory_order_relaxed);
         if (last_topk_k_ > 0u && sp.top_k >= 1 && (uint32_t)sp.top_k <= last_topk_k_) {
             const float* vals   = (const float*)s_cand_val_.cpu_ptr   + (size_t)row * last_topk_stride_;
             const int32_t* idxs = (const int32_t*)s_cand_idx_.cpu_ptr + (size_t)row * last_topk_stride_;
@@ -3534,20 +4076,29 @@ private:
             return;
         }
         uint32_t cnt = ((const uint32_t*)s_cand_cnt_.cpu_ptr)[row];
-        if (cnt > 0u && cnt <= 512u) {
+        if (cnt > 0u && cnt <= last_cand_cap_) {
             float rmax = ((const float*)s_cand_rmax_.cpu_ptr)[row];
-            const float* vals = (const float*)s_cand_val_.cpu_ptr + (size_t)row * 512ull;
-            const int32_t* idxs = (const int32_t*)s_cand_idx_.cpu_ptr + (size_t)row * 512ull;
-            build_filtered_dist_from_cands(vals, idxs, cnt, rmax, sp, out, sample_scratch_);
+            const float* vals   = (last_cand_cap_ > 512u)
+                ? ((const float*)s_splitk_[0].cpu_ptr   + (size_t)row * last_cand_cap_)
+                : ((const float*)s_cand_val_.cpu_ptr    + (size_t)row * 512ull);
+            const int32_t* idxs = (last_cand_cap_ > 512u)
+                ? ((const int32_t*)s_splitk_[1].cpu_ptr + (size_t)row * last_cand_cap_)
+                : ((const int32_t*)s_cand_idx_.cpu_ptr  + (size_t)row * 512ull);
+            build_filtered_dist_from_cands(vals, idxs, cnt, rmax, sp, out, scratch);
         } else {
-            build_filtered_dist(last_logits(row), NemoChonkConfig::VOCAB_SIZE, sp, out, sample_scratch_);
+            prof_cand_overflows_.fetch_add(1u, std::memory_order_relaxed);
+            build_filtered_dist(last_logits(row), NemoChonkConfig::VOCAB_SIZE, sp, out, scratch);
         }
+    }
+
+    void build_dist_from_gpu(uint32_t row, const SampleParams& sp, SparseDist& out) {
+        build_dist_from_gpu_ts(row, sp, out, sample_scratch_);
     }
 
     static float sample_margin(const SampleParams& sp) {
         if (sp.temperature <= 1e-6f) return 0.5f;
-        float log_mp = (sp.min_p > 0.0f) ? -std::log(sp.min_p) : 18.0f;
-        return std::min(18.0f, log_mp) * sp.temperature + 0.05f;
+        float log_mp = (sp.min_p > 0.0f) ? -std::log(sp.min_p) : 15.5f;
+        return std::min(15.5f, log_mp) * sp.temperature + 0.05f;
     }
 
     // ---- Single-Slot Forward Pass (Prefill / AR / Verify / 2-Branch Tree Verify) ----
@@ -3563,6 +4114,7 @@ private:
         uint32_t start_pos = kv.seq_len;
         bf16_r8_active_ = (use_bf16_r8_ && B >= 13u && B <= 32u && (start_pos >= 64u || kv.pld.prompt_len() >= 128u));
 
+        wait_pending_dma_gpu();
         mm_cmd_begin(ctx_);
         mm_enc_begin(ctx_);
 
@@ -3889,16 +4441,23 @@ private:
                 uint64_t sc_off  = (uint64_t)off * (uint64_t)max_ctx_ * 4ull;
                 uint64_t sel_off = (uint64_t)off * NemoChonkConfig::DSA_TOPK * sizeof(int32_t);
                 struct { uint32_t B, start_pos, total_len, topk; } tp{len, sp, tl, NemoChonkConfig::DSA_TOPK};
-                bind_and_dispatch(pso_idx_topk_, {s_idx_scores_.gpu_addr + sc_off, s_idx_sel_.gpu_addr + sel_off},
+                bind_and_dispatch((use_idx_topk_r10_ && tl <= 65535u) ? pso_idx_topk_r10_ : pso_idx_topk_,
+                                  {s_idx_scores_.gpu_addr + sc_off, s_idx_sel_.gpu_addr + sel_off},
                                   &tp, sizeof(tp), len, 1, 1, 256);
             }
             mm_enc_barrier(ctx_);
         }
 
         if (do_rag3d) {
-            bind_and_dispatch(pso_dsa_sdpa_rag_r8_,
-                              {s_dsa_qkv_.gpu_addr, s_idx_sel_.gpu_addr, s_dsa_o_.gpu_addr, dsa_desc_a},
-                              &drp, sizeof(drp), NemoChonkConfig::DSA_Q_HEADS, max_len, n_slots, 128);
+            if (dsa_sdpa_r10_mode_ >= 1) {
+                bind_and_dispatch(pso_dsa_sdpa_g4_r10_,
+                                  {s_dsa_qkv_.gpu_addr, s_idx_sel_.gpu_addr, s_dsa_o_.gpu_addr, dsa_desc_a},
+                                  &drp, sizeof(drp), 4u, max_len, n_slots, 128);
+            } else {
+                bind_and_dispatch(pso_dsa_sdpa_rag_r8_,
+                                  {s_dsa_qkv_.gpu_addr, s_idx_sel_.gpu_addr, s_dsa_o_.gpu_addr, dsa_desc_a},
+                                  &drp, sizeof(drp), NemoChonkConfig::DSA_Q_HEADS, max_len, n_slots, 128);
+            }
         } else {
             for (uint32_t i = 0; i < n_slots; ++i) {
                 const auto& kv = kv_[slots[i]];
@@ -3932,6 +4491,7 @@ private:
                                     uint32_t topk_req = 0u) {
         std::memcpy(s_token_ids_.cpu_ptr, ids, B_tot * sizeof(int32_t));
         bf16_r8_active_ = (use_bf16_r8_ && n_slots >= 8u);
+        wait_pending_dma_gpu();
         mm_cmd_begin(ctx_);
         mm_enc_begin(ctx_);
 
@@ -4021,6 +4581,7 @@ private:
         std::memcpy(s_token_ids_.cpu_ptr, ids, B_tot * sizeof(int32_t));
         bf16_r8_active_ = (use_bf16_r8_ && n_slots >= 8u);
 
+        wait_pending_dma_gpu();
         mm_cmd_begin(ctx_);
         mm_enc_begin(ctx_);
 

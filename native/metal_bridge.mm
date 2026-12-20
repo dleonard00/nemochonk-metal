@@ -57,6 +57,7 @@ struct MMContext {
     id<MTL4CommandAllocator> allocators[CMD_RING];
     id<MTL4CommandBuffer> cmdbufs[CMD_RING];
     dispatch_semaphore_t slot_sems[CMD_RING];
+    uint64_t slot_tickets[CMD_RING];
     id<MTL4CommandBuffer> cmdbuf; // active slot for current encoding
     int ring_idx;
     id<MTL4ComputeCommandEncoder> encoder;
@@ -102,7 +103,8 @@ int mm_load_libraries(MMContext* ctx, const char* metallib_path) {
                 @"kernels_r6.metal",
                 @"kernels_r7.metal",
                 @"kernels_r8.metal",
-                @"kernels_r9.metal"
+                @"kernels_r9.metal",
+                @"kernels_r10.metal"
             ];
             BOOL metallibFresh = NO;
             if (exists && !isDir && [pathStr hasSuffix:@".metallib"]) {
@@ -268,6 +270,7 @@ MMContext* mm_init_device(void) {
             ctx->allocators[i] = allocs[i];
             ctx->cmdbufs[i] = cbs[i];
             ctx->slot_sems[i] = dispatch_semaphore_create(0);
+            ctx->slot_tickets[i] = 0;
         }
         ctx->cmdbuf = cbs[0];
         ctx->ring_idx = 0;
@@ -690,6 +693,10 @@ int mm_cmd_begin(MMContext* ctx) {
             ctx->bank_dirty[ctx->active_bank] = false;
         }
         ctx->ring_idx = (ctx->ring_idx + 1) % CMD_RING;
+        if (ctx->slot_tickets[ctx->ring_idx] != 0) {
+            mm_cmd_wait_event(ctx, ctx->slot_tickets[ctx->ring_idx]);
+            ctx->slot_tickets[ctx->ring_idx] = 0;
+        }
         ctx->cmd_id++;
         id<MTL4CommandAllocator> alloc = ctx->allocators[ctx->ring_idx];
         ctx->cmdbuf = ctx->cmdbufs[ctx->ring_idx];
@@ -791,6 +798,50 @@ int mm_cmd_wait_ticket(MMContext* ctx, uint64_t ticket) {
     if (dispatch_semaphore_wait(ctx->slot_sems[slot], dispatch_time(DISPATCH_TIME_NOW, 60LL * NSEC_PER_SEC)) != 0) {
         fprintf(stderr, "[metal] FATAL: GPU feedback wait timeout (60s) on slot=%d\n", slot);
         return -1;
+    }
+    return 0;
+}
+
+uint64_t mm_cmd_submit_event(MMContext* ctx) {
+    if (!ctx) return 0;
+    [ctx->cmdbuf endCommandBuffer];
+    id<MTL4CommandBuffer> cbs[1] = { ctx->cmdbuf };
+    uint64_t target = ++ctx->event_counter;
+    [ctx->queue commit:cbs count:1];
+    [ctx->queue signalEvent:ctx->event value:target];
+    ctx->slot_tickets[ctx->ring_idx] = target;
+    return target;
+}
+
+void mm_cmd_queue_wait_event(MMContext* ctx, uint64_t ticket) {
+    if (!ctx || ticket == 0) return;
+    [ctx->queue waitForEvent:ctx->event value:ticket];
+}
+
+int mm_cmd_wait_event(MMContext* ctx, uint64_t ticket) {
+    if (!ctx || ticket == 0) return 0;
+    if (ctx->event.signaledValue >= ticket) return 0;
+    static uint64_t spin_limit_ns = []() -> uint64_t {
+        const char* e = getenv("NEMOCHONK_SPIN_MS");
+        double ms = (e && *e) ? atof(e) : 25.0;
+        if (ms < 0.0) ms = 0.0;
+        if (ms > 200.0) ms = 200.0;
+        return (uint64_t)(ms * 1000000.0);
+    }();
+    if (spin_limit_ns > 0) {
+        uint64_t spin_start = monotonic_ns();
+        while (ctx->event.signaledValue < ticket) {
+            if ((monotonic_ns() - spin_start) > spin_limit_ns) break;
+            #if defined(__aarch64__)
+            asm volatile("yield" ::: "memory");
+            #endif
+        }
+    }
+    if (ctx->event.signaledValue < ticket) {
+        if (![ctx->event waitUntilSignaledValue:ticket timeoutMS:60000]) {
+            fprintf(stderr, "[metal] FATAL: MTLSharedEvent wait timeout (60s) on ticket=%llu\n", (unsigned long long)ticket);
+            return -1;
+        }
     }
     return 0;
 }

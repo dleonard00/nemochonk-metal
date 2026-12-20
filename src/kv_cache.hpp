@@ -97,6 +97,7 @@ struct KVCacheSlot {
     uint32_t mtp_pos = 0;
     uint32_t mtp_pend_cnt = 0;
     uint32_t mtp_pend_start = 0;
+    uint32_t mtp_pend_cap = 64;
     uint32_t pending_gdp_replay = 0;
     float    accept_ema = 0.78f;
     bool     has_mtp = false;
@@ -144,8 +145,10 @@ struct KVCacheSlot {
             mtp_dsa.idx_k_cache = arena.alloc((size_t)max_ctx * NemoChonkConfig::IDX_HD * 2ull);
         }
         mtp_h_save  = arena.alloc((size_t)NemoChonkConfig::H * 2ull);
-        mtp_pend_h  = arena.alloc(64ull * NemoChonkConfig::H * 2ull);
-        mtp_pend_id = arena.alloc(64ull * sizeof(int32_t));
+        size_t pend_cap = (gdp_rings > GdpLayerState::BATCH_RING_SLOTS) ? 128ull : 16ull;
+        mtp_pend_h  = arena.alloc(pend_cap * NemoChonkConfig::H * 2ull);
+        mtp_pend_id = arena.alloc(pend_cap * sizeof(int32_t));
+        mtp_pend_cap = (uint32_t)pend_cap;
         allocated = true;
     }
 
