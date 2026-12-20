@@ -32,6 +32,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -96,6 +97,7 @@ struct ParsedPrompt {
     SampleParams sp{};
     std::string req_model;
     std::vector<std::string> stop_strings;
+    bool had_explicit_seed = false;
 };
 
 class TokenizerWorker {
@@ -170,13 +172,16 @@ public:
     }
 };
 
-// Move 37 R8: 4-Worker Pre-Warmed TokenizerPool (eliminates c16/c32/c64 burst serialization!)
+// Move 37 R9: 8-Worker Pre-Warmed TokenizerPool + C++ Exact-Body LRU Cache (0.01ms hit, 2x burst parallelism!)
 class TokenizerClient {
 public:
-    static constexpr int N_WORKERS = 4;
+    static constexpr int N_WORKERS = 8;
+    static constexpr size_t CACHE_CAP = 64;
     TokenizerWorker workers_[N_WORKERS];
     std::atomic<uint32_t> rr_{0};
     int n_active_ = 0;
+    std::mutex cache_mu_;
+    std::list<std::pair<std::string, ParsedPrompt>> cache_lru_;
 
     ~TokenizerClient() { stop(); }
 
@@ -209,6 +214,24 @@ public:
     }
 
     ParsedPrompt parse_and_tokenize(const std::string& raw_body, const char* endpoint) {
+        std::string ckey;
+        ckey.reserve(raw_body.size() + 16);
+        ckey.append(endpoint);
+        ckey.push_back('\0');
+        ckey.append(raw_body);
+        {
+            std::lock_guard<std::mutex> lk(cache_mu_);
+            for (auto it = cache_lru_.begin(); it != cache_lru_.end(); ++it) {
+                if (it->first == ckey) {
+                    ParsedPrompt hit = it->second;
+                    if (it != cache_lru_.begin()) cache_lru_.splice(cache_lru_.begin(), cache_lru_, it);
+                    if (!hit.had_explicit_seed) {
+                        hit.sp.seed = (uint64_t)(std::chrono::high_resolution_clock::now().time_since_epoch().count() & 0x7FFFFFFFull);
+                    }
+                    return hit;
+                }
+            }
+        }
         ParsedPrompt res;
         std::string line;
         line.reserve(raw_body.size() + 40);
@@ -296,8 +319,10 @@ public:
         }
         if ((p = find_val("seed")) != std::string::npos && resp.compare(p, 4, "null") != 0) {
             res.sp.seed = (uint64_t)std::strtoull(resp.c_str() + p, nullptr, 10);
+            res.had_explicit_seed = true;
         } else {
             res.sp.seed = (uint64_t)(std::chrono::high_resolution_clock::now().time_since_epoch().count() & 0x7FFFFFFFull);
+            res.had_explicit_seed = false;
         }
         if ((p = find_val("stop")) != std::string::npos && resp[p] == '[') {
             ++p;
@@ -311,6 +336,11 @@ public:
             }
         }
         res.ok = !res.ids.empty();
+        if (res.ok) {
+            std::lock_guard<std::mutex> lk(cache_mu_);
+            cache_lru_.emplace_front(std::move(ckey), res);
+            if (cache_lru_.size() > CACHE_CAP) cache_lru_.pop_back();
+        }
         return res;
     }
 };
@@ -493,16 +523,25 @@ private:
                     batch_new.push_back(std::move(pending.front()));
                     pending.pop_front();
                 }
-                // Move 37 R8 Zero-c1-Penalty TokGuard Burst Coalescing (55 ms ceiling for c32/c64 bursts, 0 ms for c1!):
-                if (active.empty() && !batch_new.empty() && batch_new.size() < free_slots.size() &&
-                    inflight_tok.load(std::memory_order_acquire) > 0) {
-                    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(55);
-                    while (batch_new.size() < free_slots.size() &&
-                           inflight_tok.load(std::memory_order_acquire) > 0 &&
-                           std::chrono::steady_clock::now() < deadline) {
-                        pend_cv.wait_until(lk, deadline, [&]() {
-                            return stop_flag.load() || !pending.empty() || inflight_tok.load(std::memory_order_acquire) == 0;
-                        });
+                // Move 37 R9 Atomic Accept->TokGuard + 3ms Quiet-Burst Grace (0.000ms on c1, 100% single-wave c8..c64 even on C++ LRU hits!):
+                if (!batch_new.empty() && batch_new.size() < free_slots.size() &&
+                    (inflight_tok.load(std::memory_order_acquire) > 0 || (active.empty() && batch_new.size() >= 2u))) {
+                    auto wait_ms = active.empty() ? std::chrono::milliseconds(120) : std::chrono::milliseconds(12);
+                    auto deadline = std::chrono::steady_clock::now() + wait_ms;
+                    while (batch_new.size() < free_slots.size() && std::chrono::steady_clock::now() < deadline) {
+                        if (inflight_tok.load(std::memory_order_acquire) > 0) {
+                            pend_cv.wait_until(lk, deadline, [&]() {
+                                return stop_flag.load() || !pending.empty() || inflight_tok.load(std::memory_order_acquire) == 0;
+                            });
+                        } else if (active.empty() && batch_new.size() >= 2u) {
+                            auto q_dl = std::min(deadline, std::chrono::steady_clock::now() + std::chrono::milliseconds(3));
+                            bool woke = pend_cv.wait_until(lk, q_dl, [&]() {
+                                return stop_flag.load() || !pending.empty() || inflight_tok.load(std::memory_order_acquire) > 0;
+                            });
+                            if (!woke) break;
+                        } else {
+                            break;
+                        }
                         while (!pending.empty() && batch_new.size() < free_slots.size()) {
                             batch_new.push_back(std::move(pending.front()));
                             pending.pop_front();
@@ -604,7 +643,8 @@ private:
                 as.gen_tokens = 0u;
                 as.anchor = pf.first_token;
                 bool done_now = emit_tokens(as, &pf.first_token, 1);
-                eng->commit_pending_prefix_snapshot(sid);
+                bool defer_pld_past_t1 = (!done_now && pf.prompt_tokens >= 512u && pf.first_token == TOK_THINK_OPEN);
+                eng->commit_pending_prefix_snapshot(sid, !defer_pld_past_t1);
                 if (done_now) {
                     free_slots.push_back(sid);
                 } else {
@@ -643,7 +683,9 @@ private:
                     int eff_md = (as.prompt_tokens >= 512u && as.gen_tokens == 1u && as.anchor == TOK_THINK_OPEN) ? 1 : mtp_depth;
                     int32_t bonus = eng->step_c1_spec(as.slot_id, as.anchor, eff_md, use_q4_head, emitted, enable_pld);
                     as.anchor = bonus;
-                    if (emit_tokens(as, emitted.data(), (int)emitted.size())) {
+                    bool fin_c1 = emit_tokens(as, emitted.data(), (int)emitted.size());
+                    eng->commit_pending_pld(as.slot_id);
+                    if (fin_c1) {
                         free_slots.push_back(as.slot_id);
                         active.clear();
                     }
@@ -712,7 +754,9 @@ struct ServerCtx {
 struct TokGuard {
     NativeEngineWorker* w;
     bool released = false;
-    explicit TokGuard(NativeEngineWorker* wk) : w(wk) { w->inflight_tok.fetch_add(1, std::memory_order_acq_rel); }
+    explicit TokGuard(NativeEngineWorker* wk, bool adopt = false) : w(wk) {
+        if (!adopt) w->inflight_tok.fetch_add(1, std::memory_order_acq_rel);
+    }
     void submit_and_release(const std::shared_ptr<GenRequest>& req) {
         if (!released) {
             released = true;
@@ -905,8 +949,8 @@ static std::string make_models_json(ServerCtx* sc) {
     return std::string(buf);
 }
 
-static bool handle_openai_chat(int fd, ServerCtx* sc, const HttpRequest& req) {
-    TokGuard tg(sc->worker);
+static bool handle_openai_chat(int fd, ServerCtx* sc, const HttpRequest& req, bool adopt_tok) {
+    TokGuard tg(sc->worker, adopt_tok);
     ParsedPrompt pp = sc->tok_client->parse_and_tokenize(req.body, "openai");
     if (!pp.ok) {
         return send_http_json(fd, 400, "Bad Request", "{\"error\":\"" + json_escape(pp.error) + "\"}", req.keep_alive);
@@ -1083,8 +1127,8 @@ static bool handle_openai_chat(int fd, ServerCtx* sc, const HttpRequest& req) {
     return send_http_json(fd, 200, "OK", body, req.keep_alive);
 }
 
-static bool handle_openai_completions(int fd, ServerCtx* sc, const HttpRequest& req) {
-    TokGuard tg(sc->worker);
+static bool handle_openai_completions(int fd, ServerCtx* sc, const HttpRequest& req, bool adopt_tok) {
+    TokGuard tg(sc->worker, adopt_tok);
     ParsedPrompt pp = sc->tok_client->parse_and_tokenize(req.body, "completions");
     if (!pp.ok) {
         return send_http_json(fd, 400, "Bad Request", "{\"error\":\"" + json_escape(pp.error) + "\"}", req.keep_alive);
@@ -1205,8 +1249,8 @@ static bool handle_openai_completions(int fd, ServerCtx* sc, const HttpRequest& 
     return send_http_json(fd, 200, "OK", body, req.keep_alive);
 }
 
-static bool handle_anthropic_messages(int fd, ServerCtx* sc, const HttpRequest& req) {
-    TokGuard tg(sc->worker);
+static bool handle_anthropic_messages(int fd, ServerCtx* sc, const HttpRequest& req, bool adopt_tok) {
+    TokGuard tg(sc->worker, adopt_tok);
     ParsedPrompt pp = sc->tok_client->parse_and_tokenize(req.body, "anthropic");
     if (!pp.ok) {
         return send_http_json(fd, 400, "Bad Request", "{\"error\":\"" + json_escape(pp.error) + "\"}", req.keep_alive);
@@ -1414,7 +1458,15 @@ static bool handle_anthropic_messages(int fd, ServerCtx* sc, const HttpRequest& 
     return send_http_json(fd, 200, "OK", body, req.keep_alive);
 }
 
-static void handle_client(int fd, ServerCtx* sc) {
+static void handle_client(int fd, ServerCtx* sc, bool has_accept_tok) {
+    auto release_accept_tok = [&]() {
+        if (has_accept_tok) {
+            has_accept_tok = false;
+            if (sc->worker->inflight_tok.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                sc->worker->notify_tok_done();
+            }
+        }
+    };
     int one = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
     std::string rbuf;
@@ -1423,23 +1475,30 @@ static void handle_client(int fd, ServerCtx* sc) {
         HttpRequest req;
         if (!read_http_request(fd, rbuf, req)) break;
         bool ok = false;
-        if (req.method == "GET" && req.path == "/health") {
-            ok = send_http_json(fd, 200, "OK", make_health_json(sc), req.keep_alive);
-        } else if (req.method == "GET" && req.path == "/stats") {
-            ok = send_http_json(fd, 200, "OK", make_health_json(sc), req.keep_alive);
-        } else if (req.method == "GET" && req.path == "/v1/models") {
-            ok = send_http_json(fd, 200, "OK", make_models_json(sc), req.keep_alive);
-        } else if (req.method == "POST" && req.path == "/v1/chat/completions") {
-            ok = handle_openai_chat(fd, sc, req);
+        if (req.method == "POST" && req.path == "/v1/chat/completions") {
+            bool adopt = has_accept_tok; has_accept_tok = false;
+            ok = handle_openai_chat(fd, sc, req, adopt);
         } else if (req.method == "POST" && req.path == "/v1/completions") {
-            ok = handle_openai_completions(fd, sc, req);
+            bool adopt = has_accept_tok; has_accept_tok = false;
+            ok = handle_openai_completions(fd, sc, req, adopt);
         } else if (req.method == "POST" && req.path == "/v1/messages") {
-            ok = handle_anthropic_messages(fd, sc, req);
+            bool adopt = has_accept_tok; has_accept_tok = false;
+            ok = handle_anthropic_messages(fd, sc, req, adopt);
         } else {
-            ok = send_http_json(fd, 404, "Not Found", "{\"error\":\"not found\"}", req.keep_alive);
+            release_accept_tok();
+            if (req.method == "GET" && req.path == "/health") {
+                ok = send_http_json(fd, 200, "OK", make_health_json(sc), req.keep_alive);
+            } else if (req.method == "GET" && req.path == "/stats") {
+                ok = send_http_json(fd, 200, "OK", make_health_json(sc), req.keep_alive);
+            } else if (req.method == "GET" && req.path == "/v1/models") {
+                ok = send_http_json(fd, 200, "OK", make_models_json(sc), req.keep_alive);
+            } else {
+                ok = send_http_json(fd, 404, "Not Found", "{\"error\":\"not found\"}", req.keep_alive);
+            }
         }
         if (!ok || !req.keep_alive) break;
     }
+    release_accept_tok();
     ::close(fd);
 }
 
@@ -1568,7 +1627,8 @@ int main(int argc, char** argv) {
             if (g_shutdown.load()) break;
             continue;
         }
-        std::thread(handle_client, cfd, &sc).detach();
+        worker.inflight_tok.fetch_add(1, std::memory_order_acq_rel);
+        std::thread(handle_client, cfd, &sc, true).detach();
     }
 
     worker.shutdown();

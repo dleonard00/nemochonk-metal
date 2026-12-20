@@ -101,7 +101,8 @@ int mm_load_libraries(MMContext* ctx, const char* metallib_path) {
                 @"kernels_r5.metal",
                 @"kernels_r6.metal",
                 @"kernels_r7.metal",
-                @"kernels_r8.metal"
+                @"kernels_r8.metal",
+                @"kernels_r9.metal"
             ];
             BOOL metallibFresh = NO;
             if (exists && !isDir && [pathStr hasSuffix:@".metallib"]) {

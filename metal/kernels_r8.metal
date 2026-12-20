@@ -1728,8 +1728,9 @@ kernel void dsa_kv_idx_write_ragged_r8(
     const uint row = d.row_off + b;
     const uint pos = d.start_pos + b;
     device const bfloat* qrow = qkv + (uint64_t)row * p.qkv_stride;
-    d.k_cache[(uint64_t)pos * 256ull + tid] = qrow[4096u + tid];
-    d.v_cache[(uint64_t)pos * 256ull + tid] = qrow[4352u + tid];
+    const uint k_off = p.qkv_stride - 512u;
+    d.k_cache[(uint64_t)pos * 256ull + tid] = qrow[k_off + tid];
+    d.v_cache[(uint64_t)pos * 256ull + tid] = qrow[k_off + 256u + tid];
 
     // All 256 threads participate uniformly in threadgroup barriers (tid < 128 computes LayerNorm(idx_k[128]) + idx_w[4])!
     threadgroup float sbuf[4];

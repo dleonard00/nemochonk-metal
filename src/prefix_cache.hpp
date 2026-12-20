@@ -14,7 +14,7 @@ namespace nemochonk {
 // Zero mm_buf_alloc() / mm_residency_commit() on hot TTFT path + Zero-Split In-Pass Snapshots!
 class PrefixCache {
 public:
-    static constexpr uint32_t POOL_SLOTS = 3u;
+    static constexpr uint32_t POOL_SLOTS = 4u;
 
     struct PoolSlot {
         MMBuffer* buf = nullptr;
@@ -79,18 +79,19 @@ public:
         if (!ctx_ || len < 32u) return false;
         for (const auto& e : entries_) {
             size_t n = e.tokens.size();
-            if (n > 0u && n < len && std::memcmp(e.tokens.data(), toks, n * sizeof(int32_t)) == 0) return true;
+            if (n > 0u && n <= len && std::memcmp(e.tokens.data(), toks, n * sizeof(int32_t)) == 0) return true;
         }
         return false;
     }
 
-    uint32_t restore_longest(const std::vector<int32_t>& prompt, KVCacheSlot& dst) {
+    uint32_t restore_longest(const std::vector<int32_t>& prompt, KVCacheSlot& dst, bool allow_exact = true) {
         if (!ctx_) return 0u;
         auto best_it = entries_.end();
         size_t best_len = 0;
         for (auto it = entries_.begin(); it != entries_.end(); ++it) {
             size_t n = it->tokens.size();
-            if (n > best_len && n < prompt.size() &&
+            bool len_ok = allow_exact ? (n <= prompt.size()) : (n < prompt.size());
+            if (n > best_len && len_ok &&
                 std::memcmp(it->tokens.data(), prompt.data(), n * sizeof(int32_t)) == 0) {
                 best_len = n;
                 best_it = it;

@@ -159,6 +159,174 @@ int main(int argc, char** argv) {
         return 0;
     }
 
+    if (argc > 5 && std::strcmp(argv[5], "--ab-r9-pf") == 0) {
+        printf("\n=== Move 37 R9 Wave 3B: Real-Text Diverse 4K/8K/16K Cold Prefill MoE A/B (R6 m0 vs R9 8.5KiB 3-TG m5) ===\n");
+        for (int diverse = 0; diverse < 2; ++diverse) {
+            printf("\n--- %s Tokens ---\n", diverse ? "DIVERSE REALISTIC (Uniform 512E)" : "REPEATED 26-tok");
+            for (uint32_t plen : {4096u, 8192u, 16384u}) {
+                std::vector<int32_t> p(plen);
+                uint64_t rng = 0x123456789abcdef0ull + plen;
+                for (uint32_t i = 0; i < plen; ++i) {
+                    if (!diverse) {
+                        p[i] = prompt[i % prompt.size()];
+                    } else {
+                        rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+                        p[i] = 1200 + (int32_t)(rng % 18000u);
+                    }
+                }
+                double best[2] = {1e9, 1e9};
+                int32_t tok[2] = {0, 0};
+                for (int ci = 0; ci < 2; ++ci) {
+                    eng.set_moe_r8_mode(ci == 0 ? 0 : 5);
+                    eng.prefill(p, true);
+                    for (int r = 0; r < 2; ++r) {
+                        double t0 = nemochonk::now_s();
+                        tok[ci] = eng.prefill(p, true);
+                        double dt = nemochonk::now_s() - t0;
+                        if (dt < best[ci]) best[ci] = dt;
+                    }
+                }
+                printf("  plen=%5u: R6_m0=%7.1f -> R9_m5(8.5KiB 4SG BM64)=%7.1f tok/s (%+5.2f%%) | %s\n",
+                       plen, (double)plen / best[0], (double)plen / best[1],
+                       100.0 * (best[0] - best[1]) / best[0], (tok[0] == tok[1]) ? "EXACT" : "DIFF!");
+                fflush(stdout);
+            }
+        }
+        return 0;
+    }
+
+    if (argc > 5 && std::strcmp(argv[5], "--ab-r9") == 0) {
+        printf("\n=== Move 37 R9 Controlled A/B Suite (100%% Bit-Exact MXFP4 + BF16) ===\n");
+
+        // 1. 4K / 8K / 16K Cold Prefill: R8 vs +512-dim KV-only MTP slice
+        printf("\n--- 1. Cold Prefill A/B (4K/8K/16K: R8 vs +MTP_KV_SLICE_512) ---\n");
+        for (uint32_t plen : {4096u, 8192u, 16384u}) {
+            std::vector<int32_t> p(plen);
+            for (uint32_t i = 0; i < plen; ++i) p[i] = prompt[i % prompt.size()];
+            double best[2] = {1e9, 1e9};
+            int32_t tok[2] = {0, 0};
+            for (int m = 0; m < 2; ++m) {
+                eng.set_mtp_kv_slice(m == 1);
+                eng.prefill(p, true);
+                for (int r = 0; r < 2; ++r) {
+                    double t0 = nemochonk::now_s();
+                    tok[m] = eng.prefill(p, true);
+                    double dt = nemochonk::now_s() - t0;
+                    if (dt < best[m]) best[m] = dt;
+                }
+            }
+            printf("  plen=%5u: R8=%7.1f -> R9=%7.1f tok/s (%+5.2f%%) | %s\n",
+                   plen, (double)plen / best[0], (double)plen / best[1],
+                   100.0 * (best[0] - best[1]) / best[0], (tok[0] == tok[1]) ? "EXACT" : "DIFF!");
+            fflush(stdout);
+        }
+        eng.set_mtp_kv_slice(true);
+
+        // 2. Q4 Draft Head Micro-A/B: mb8 vs nax_r9 (B=8, 16, 32, 64)
+        printf("\n--- 2. Q4 Draft Head Micro-A/B (mb8 vs NAX_R9) ---\n");
+        eng.prefill(prompt, true);
+        for (uint32_t bq : {8u, 16u, 32u, 64u}) eng.bench_q4_draft_head_ab(bq);
+        eng.set_q4_nax_r9(true);
+
+        // 3. Mid/High-Batch Verify A/B (B=48, 64, 128, 160, 192, 224, 256): R8(3bkt<=191) vs R9(3bkt<=256) vs +bf16_m64_r9
+        printf("\n--- 3. Verify Scaling A/B (B=48..256: R8 vs 3bkt<=256 vs +bf16_m64_r9) ---\n");
+        printf("  %4s | %9s | %9s | %9s | %s\n", "B", "R8_base", "3bkt<=256", "+bf16m64", "Best vs R8");
+        eng.set_c1_pld_3bkt(true);
+        for (uint32_t Bv : {48u, 64u, 128u, 160u, 192u, 224u, 256u}) {
+            std::vector<int32_t> pv(Bv);
+            for (uint32_t i = 0; i < Bv; ++i) pv[i] = prompt[(i * 7u) % prompt.size()];
+            double med[3]{};
+            int32_t toks[3]{};
+            for (int ci = 0; ci < 3; ++ci) {
+                eng.set_bf16_r8(true);
+                eng.set_3bkt_r8(true);
+                eng.set_3bkt_max_b(ci == 0 ? 191u : 256u);
+                eng.set_bf16_m64_r9(ci == 2);
+                toks[ci] = eng.prefill(pv, false);
+                std::vector<double> ts;
+                for (int r = 0; r < 5; ++r) {
+                    double ts0 = nemochonk::now_s();
+                    toks[ci] = eng.prefill(pv, false);
+                    ts.push_back((nemochonk::now_s() - ts0) * 1000.0);
+                }
+                std::sort(ts.begin(), ts.end());
+                med[ci] = ts[2];
+            }
+            bool par_ok = (toks[1] == toks[0] && toks[2] == toks[0]);
+            double best = std::min(med[1], med[2]);
+            printf("  %4u | %7.2fms | %7.2fms | %7.2fms | %+6.1f%% (%s)\n",
+                   Bv, med[0], med[1], med[2], 100.0 * (best - med[0]) / med[0], par_ok ? "EXACT" : "DIFF!");
+            fflush(stdout);
+        }
+        eng.set_c1_pld_3bkt(false);
+        eng.set_bf16_m64_r9(false);
+        eng.set_3bkt_max_b(256u);
+
+        // 4. c8 / c16 / c32 / c64 Batched MTP A/B (64 tok/slot, 64/64 exact!): R8 vs R9!
+        printf("\n--- 4. c8 / c16 / c32 / c64 Batched MTP A/B (64 tok/slot, R8 vs R9) ---\n");
+        for (uint32_t ns : {8u, 16u, 32u, 64u}) {
+            for (int mode = 0; mode < 2; ++mode) {
+                eng.set_mtp_kv_slice(mode == 1);
+                eng.set_bat_mtp_ref(mode == 1);
+                eng.set_q4_nax_r9(mode == 1);
+                eng.set_3bkt_max_b(mode == 1 ? 256u : 191u);
+                eng.mtp_stats().reset();
+                uint32_t slots[64];
+                const std::vector<int32_t>* ptrs[64];
+                nemochonk::SampleParams sps[64];
+                nemochonk::PrefillResult pres[64];
+                for (uint32_t i = 0; i < ns; ++i) {
+                    slots[i] = i; ptrs[i] = &prompt;
+                    sps[i].temperature = 0.0f; sps[i].seed = 42ull + i;
+                }
+                double tpf0 = nemochonk::now_s();
+                eng.prefill_batch_cold(slots, ptrs, sps, ns, true, pres);
+                double pf_ms = (nemochonk::now_s() - tpf0) * 1000.0;
+                std::vector<int32_t> outs[64];
+                int32_t anc[64];
+                for (uint32_t i = 0; i < ns; ++i) {
+                    anc[i] = pres[i].first_token;
+                    outs[i].push_back(anc[i]);
+                }
+                int32_t tflat[64 * 8], cnts[64];
+                double t0 = nemochonk::now_s();
+                while (true) {
+                    uint32_t act_s[64], imap[64], n_act = 0;
+                    int32_t act_a[64];
+                    for (uint32_t i = 0; i < ns; ++i) {
+                        if ((int)outs[i].size() < 64) {
+                            act_s[n_act] = slots[i]; act_a[n_act] = anc[i]; imap[n_act] = i; n_act++;
+                        }
+                    }
+                    if (n_act == 0) break;
+                    eng.step_batch_mtp_k(act_s, act_a, n_act, -1, true, tflat, cnts);
+                    for (uint32_t j = 0; j < n_act; ++j) {
+                        uint32_t i = imap[j]; int c = cnts[j];
+                        for (int k = 0; k < c; ++k) outs[i].push_back(tflat[8u * j + (uint32_t)k]);
+                        anc[i] = tflat[8u * j + (uint32_t)(c - 1)];
+                    }
+                }
+                double dt = nemochonk::now_s() - t0;
+                int tot_tok = 0, exact_s = 0;
+                for (uint32_t i = 0; i < ns; ++i) {
+                    tot_tok += (int)outs[i].size() - 1;
+                    bool ok = true;
+                    size_t cmp = std::min(outs[i].size(), ar_out.size());
+                    for (size_t k = 0; k < cmp; ++k) if (outs[i][k] != ar_out[k]) { ok = false; break; }
+                    if (ok) exact_s++;
+                }
+                const auto& st = eng.mtp_stats();
+                printf("  [c%-2u %s T=0.0] %7.2f tok/s | pf=%5.1fms | acc=%5.1f%% | emit=%5.2f/cyc | d=%4.2fms v=%5.2fms | par=%d/%u\n",
+                       ns, mode ? "R9" : "R8", (double)tot_tok / dt, pf_ms, st.accept_pct(), st.mean_emit(),
+                       st.cycles ? st.draft_ms / st.cycles : 0.0,
+                       st.cycles ? st.verify_ms / st.cycles : 0.0,
+                       exact_s, ns);
+                fflush(stdout);
+            }
+        }
+        return 0;
+    }
+
     if (argc > 5 && std::strcmp(argv[5], "--ab-r8") == 0) {
         printf("\n=== Move 37 R8 Controlled A/B Suite (100%% Bit-Exact MXFP4 + BF16) ===\n");
 

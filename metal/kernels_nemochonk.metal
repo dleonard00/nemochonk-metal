@@ -1190,8 +1190,9 @@ kernel void dsa_kv_write(
     if (b >= p.B) return;
     uint pos = p.start_pos + b;
     device const bfloat* row = qkv + (uint64_t)b * p.qkv_stride;
-    k_cache[(uint64_t)pos * 256ull + tid] = row[4096u + tid];
-    v_cache[(uint64_t)pos * 256ull + tid] = row[4352u + tid];
+    uint k_off = p.qkv_stride - 512u;
+    k_cache[(uint64_t)pos * 256ull + tid] = row[k_off + tid];
+    v_cache[(uint64_t)pos * 256ull + tid] = row[k_off + 256u + tid];
 }
 
 struct LayerNormParams { uint32_t B, D; float eps; };
