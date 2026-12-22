@@ -3,6 +3,8 @@ name = "nemochonk-metal"
 version = "0.1.0"
 description = "Bare-metal C++20 / Metal 4.1 inference engine for mistralai/NemoChonk-Nano-95B-A7B-Preview on Apple Silicon"
 requires-python = ">=3.11"
+license = "LicenseRef-MITNC-1.0"
+license-files = ["LICENSE"]
 dependencies = [
     "fastapi>=0.115.0",
     "uvicorn[standard]>=0.32.0",
