@@ -46,6 +46,9 @@ extern char **environ;
 using namespace nemochonk;
 
 static constexpr int32_t TOK_EOS         = NemoChonkConfig::EOS_ID;         // 2
+static constexpr int32_t TOK_TOOL_CALLS  = 9;                               // [TOOL_CALLS]
+static constexpr int32_t TOK_ARGS        = 32;                              // [ARGS]
+static constexpr int32_t TOK_CALL_ID     = 33;                              // [CALL_ID]
 static constexpr int32_t TOK_THINK_OPEN  = NemoChonkConfig::THINK_START_ID; // 34
 static constexpr int32_t TOK_THINK_CLOSE = NemoChonkConfig::THINK_END_ID;   // 35
 static constexpr const char* DEFAULT_MODEL_ID = "mistralai/NemoChonk-Nano-95B-A7B-Preview";
@@ -1002,6 +1005,199 @@ static std::string make_models_json(ServerCtx* sc) {
     return std::string(buf);
 }
 
+struct NemoChonkToolCall {
+    std::string id;
+    std::string name;
+    std::string args_json;
+};
+
+static std::string nc_trim(const std::string& s) {
+    size_t a = 0;
+    while (a < s.size() && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) ++a;
+    size_t b = s.size();
+    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) --b;
+    return s.substr(a, b - a);
+}
+
+static void nc_parse_legacy_json_tools(const std::string& raw, std::vector<NemoChonkToolCall>& out) {
+    size_t pos = 0;
+    while (pos < raw.size()) {
+        size_t lb = raw.find('{', pos);
+        if (lb == std::string::npos) break;
+        int depth = 0;
+        bool in_s = false;
+        size_t end = lb;
+        while (end < raw.size()) {
+            char c = raw[end++];
+            if (in_s) {
+                if (c == '\\' && end < raw.size()) ++end;
+                else if (c == '"') in_s = false;
+            } else {
+                if (c == '"') in_s = true;
+                else if (c == '{') ++depth;
+                else if (c == '}' && --depth == 0) break;
+            }
+        }
+        std::string obj = raw.substr(lb, end - lb);
+        std::string name, call_id, args = "{}";
+        if (size_t np = obj.find("\"name\""); np != std::string::npos) {
+            if (size_t col = obj.find(':', np); col != std::string::npos) {
+                size_t p = col + 1;
+                TekkenDetokenizer::skip_ws(obj, p);
+                TekkenDetokenizer::parse_json_string(obj, p, name);
+            }
+        }
+        if (size_t ip = obj.find("\"id\""); ip != std::string::npos) {
+            if (size_t col = obj.find(':', ip); col != std::string::npos) {
+                size_t p = col + 1;
+                TekkenDetokenizer::skip_ws(obj, p);
+                TekkenDetokenizer::parse_json_string(obj, p, call_id);
+            }
+        }
+        size_t ap = obj.find("\"arguments\"");
+        if (ap == std::string::npos) ap = obj.find("\"args\"");
+        if (ap != std::string::npos) {
+            if (size_t col = obj.find(':', ap); col != std::string::npos) {
+                size_t p = col + 1;
+                TekkenDetokenizer::skip_ws(obj, p);
+                if (p < obj.size() && obj[p] == '{') {
+                    int ad = 0;
+                    bool as = false;
+                    size_t ae = p;
+                    while (ae < obj.size()) {
+                        char c = obj[ae++];
+                        if (as) {
+                            if (c == '\\' && ae < obj.size()) ++ae;
+                            else if (c == '"') as = false;
+                        } else {
+                            if (c == '"') as = true;
+                            else if (c == '{') ++ad;
+                            else if (c == '}' && --ad == 0) break;
+                        }
+                    }
+                    args = obj.substr(p, ae - p);
+                } else if (p < obj.size() && obj[p] == '"') {
+                    std::string s_args;
+                    if (TekkenDetokenizer::parse_json_string(obj, p, s_args) && !s_args.empty()) args = std::move(s_args);
+                }
+            }
+        }
+        if (!name.empty()) {
+            out.push_back(NemoChonkToolCall{
+                call_id.empty() ? gen_hex_id("call_", 12) : call_id,
+                std::move(name),
+                std::move(args)
+            });
+        }
+        pos = end;
+    }
+}
+
+static std::string format_nc_tool_calls_json(const std::vector<NemoChonkToolCall>& calls, bool is_stream = false) {
+    std::string out = "[";
+    for (size_t i = 0; i < calls.size(); ++i) {
+        if (i > 0) out.push_back(',');
+        out.append("{");
+        if (is_stream) out.append("\"index\":").append(std::to_string(i)).append(",");
+        out.append("\"id\":\"").append(json_escape(calls[i].id))
+           .append("\",\"type\":\"function\",\"function\":{\"name\":\"")
+           .append(json_escape(calls[i].name)).append("\",\"arguments\":\"")
+           .append(json_escape(calls[i].args_json)).append("\"}}");
+    }
+    out.push_back(']');
+    return out;
+}
+
+struct NemoChonkTokenState {
+    enum Mode { CONTENT, THINKING, TOOL_NAME, TOOL_ID, TOOL_ARGS };
+    Mode mode = CONTENT;
+    StreamDetok detok;
+    std::string cur_name, cur_id, cur_args;
+    std::vector<NemoChonkToolCall> completed_tools;
+
+    bool is_reasoning_now() const { return mode == THINKING; }
+
+    void finish_current_tool() {
+        std::string nm = nc_trim(cur_name);
+        std::string cid = nc_trim(cur_id);
+        std::string ag = nc_trim(cur_args);
+        if (!nm.empty()) {
+            if ((nm.front() == '[' || nm.front() == '{') && ag.empty()) {
+                nc_parse_legacy_json_tools(nm, completed_tools);
+            } else {
+                if (ag.empty()) ag = "{}";
+                completed_tools.push_back(NemoChonkToolCall{
+                    cid.empty() ? gen_hex_id("call_", 12) : cid,
+                    std::move(nm),
+                    std::move(ag)
+                });
+            }
+        }
+        cur_name.clear();
+        cur_id.clear();
+        cur_args.clear();
+    }
+
+    template <typename EmitFn>
+    void flush_detok(EmitFn&& emit_fn) {
+        std::string tail = detok.flush();
+        detok.clear();
+        if (tail.empty()) return;
+        if (mode == THINKING) emit_fn(tail, true);
+        else if (mode == CONTENT) emit_fn(tail, false);
+        else if (mode == TOOL_NAME) cur_name.append(tail);
+        else if (mode == TOOL_ID) cur_id.append(tail);
+        else if (mode == TOOL_ARGS) cur_args.append(tail);
+    }
+
+    template <typename EmitFn>
+    void push_token(int32_t tid, const TekkenDetokenizer* tbl, EmitFn&& emit_fn) {
+        if (tid == TOK_THINK_OPEN) {
+            flush_detok(emit_fn);
+            if (mode == TOOL_NAME || mode == TOOL_ID || mode == TOOL_ARGS) finish_current_tool();
+            mode = THINKING;
+            return;
+        }
+        if (tid == TOK_THINK_CLOSE) {
+            flush_detok(emit_fn);
+            mode = CONTENT;
+            return;
+        }
+        if (tid == TOK_TOOL_CALLS) {
+            flush_detok(emit_fn);
+            if (mode == TOOL_NAME || mode == TOOL_ID || mode == TOOL_ARGS) finish_current_tool();
+            mode = TOOL_NAME;
+            return;
+        }
+        if (tid == TOK_CALL_ID) {
+            flush_detok(emit_fn);
+            if (mode == TOOL_NAME || mode == TOOL_ID || mode == TOOL_ARGS) mode = TOOL_ID;
+            return;
+        }
+        if (tid == TOK_ARGS) {
+            flush_detok(emit_fn);
+            if (mode == TOOL_NAME || mode == TOOL_ID || mode == TOOL_ARGS) mode = TOOL_ARGS;
+            return;
+        }
+        std::string d = detok.push_bytes(tbl->bytes_of(tid));
+        if (d.empty()) return;
+        if (mode == THINKING) emit_fn(d, true);
+        else if (mode == CONTENT) emit_fn(d, false);
+        else if (mode == TOOL_NAME) cur_name.append(d);
+        else if (mode == TOOL_ID) cur_id.append(d);
+        else if (mode == TOOL_ARGS) cur_args.append(d);
+    }
+
+    template <typename EmitFn>
+    void finalize(EmitFn&& emit_fn) {
+        flush_detok(emit_fn);
+        if (mode == TOOL_NAME || mode == TOOL_ID || mode == TOOL_ARGS) {
+            finish_current_tool();
+            mode = CONTENT;
+        }
+    }
+};
+
 static bool handle_openai_chat(int fd, ServerCtx* sc, const HttpRequest& req, bool adopt_tok) {
     TokGuard tg(sc->worker, adopt_tok);
     ParsedPrompt pp = sc->tok_client->parse_and_tokenize(req.body, "openai");
@@ -1020,14 +1216,14 @@ static bool handle_openai_chat(int fd, ServerCtx* sc, const HttpRequest& req, bo
     long long created = (long long)time(nullptr);
     std::string esc_model = json_escape(pp.req_model.empty() ? sc->model_name : pp.req_model);
 
-    bool in_think = false;
-    StreamDetok detok;
+    NemoChonkTokenState ts;
     std::string content_tail;
     uint32_t pt = 0, ct = 0, gt = 0;
     const char* finish_reason = "stop";
 
     if (pp.stream) {
         if (!send_sse_headers(fd, req.keep_alive)) { greq->cancelled.store(true); return false; }
+        bool first_delta = true;
         StreamEvent ev;
         while (greq->pop_event(ev)) {
             pt = ev.prompt_tokens; ct = ev.cached_tokens; gt = ev.gen_tokens;
@@ -1035,60 +1231,43 @@ static bool handle_openai_chat(int fd, ServerCtx* sc, const HttpRequest& req, bo
                 std::string sse_batch;
                 sse_batch.reserve(512);
                 std::string cur_delta;
-                bool cur_is_reason = in_think;
+                bool cur_is_reason = ts.is_reasoning_now();
                 auto flush_delta = [&]() {
                     if (cur_delta.empty()) return;
                     sse_batch.append("data: {\"id\":\"").append(req_id)
                              .append("\",\"object\":\"chat.completion.chunk\",\"created\":")
                              .append(std::to_string(created)).append(",\"model\":\"").append(esc_model)
-                             .append("\",\"choices\":[{\"index\":0,\"delta\":{")
-                             .append(cur_is_reason ? "\"reasoning_content\":\"" : "\"content\":\"")
+                             .append("\",\"choices\":[{\"index\":0,\"delta\":{");
+                    if (first_delta) {
+                        sse_batch.append("\"role\":\"assistant\",");
+                        first_delta = false;
+                    }
+                    sse_batch.append(cur_is_reason ? "\"reasoning_content\":\"" : "\"content\":\"")
                              .append(json_escape(cur_delta))
                              .append("\"},\"finish_reason\":null}]}\n\n");
                     cur_delta.clear();
                 };
                 bool hit_stop = false;
-                for (int i = 0; i < ev.n_toks; ++i) {
-                    int32_t tid = ev.toks[i];
-                    if (tid == TOK_THINK_OPEN) {
-                        if (!in_think) {
-                            std::string tail = detok.flush();
-                            if (!tail.empty()) cur_delta.append(tail);
-                            flush_delta();
-                            detok.clear();
-                            in_think = true;
-                            cur_is_reason = true;
-                        }
-                        continue;
-                    }
-                    if (tid == TOK_THINK_CLOSE) {
-                        if (in_think) {
-                            std::string tail = detok.flush();
-                            if (!tail.empty()) cur_delta.append(tail);
-                            flush_delta();
-                            detok.clear();
-                            in_think = false;
-                            cur_is_reason = false;
-                        }
-                        continue;
-                    }
-                    std::string d = detok.push_bytes(sc->detok->bytes_of(tid));
-                    if (!d.empty()) {
-                        cur_delta.append(d);
-                        if (!in_think && !greq->stop_strings.empty()) {
-                            content_tail.append(d);
-                            if (content_tail.size() > 256) content_tail.erase(0, content_tail.size() - 256);
-                            for (const auto& st : greq->stop_strings) {
-                                if (content_tail.size() >= st.size() &&
-                                    content_tail.compare(content_tail.size() - st.size(), st.size(), st) == 0) {
-                                    greq->cancelled.store(true);
-                                    hit_stop = true;
-                                    break;
-                                }
+                auto on_text = [&](const std::string& d, bool is_r) {
+                    if (hit_stop || d.empty()) return;
+                    if (!cur_delta.empty() && is_r != cur_is_reason) flush_delta();
+                    cur_is_reason = is_r;
+                    cur_delta.append(d);
+                    if (!is_r && !greq->stop_strings.empty()) {
+                        content_tail.append(d);
+                        if (content_tail.size() > 256) content_tail.erase(0, content_tail.size() - 256);
+                        for (const auto& st : greq->stop_strings) {
+                            if (content_tail.size() >= st.size() &&
+                                content_tail.compare(content_tail.size() - st.size(), st.size(), st) == 0) {
+                                greq->cancelled.store(true);
+                                hit_stop = true;
+                                break;
                             }
-                            if (hit_stop) break;
                         }
                     }
+                };
+                for (int i = 0; i < ev.n_toks && !hit_stop; ++i) {
+                    ts.push_token(ev.toks[i], sc->detok, on_text);
                 }
                 flush_delta();
                 if (!sse_batch.empty()) {
@@ -1097,17 +1276,29 @@ static bool handle_openai_chat(int fd, ServerCtx* sc, const HttpRequest& req, bo
                 if (hit_stop) { finish_reason = "stop"; break; }
             } else {
                 finish_reason = ev.finish_length ? "length" : "stop";
-                std::string tail = detok.flush();
-                if (!tail.empty()) {
-                    std::string f = "data: {\"id\":\"" + req_id + "\",\"object\":\"chat.completion.chunk\",\"created\":" +
-                        std::to_string(created) + ",\"model\":\"" + esc_model +
-                        "\",\"choices\":[{\"index\":0,\"delta\":{\"" +
-                        std::string(in_think ? "reasoning_content" : "content") + "\":\"" + json_escape(tail) +
-                        "\"},\"finish_reason\":null}]}\n\n";
-                    if (!send_chunk(fd, f)) return false;
-                }
+                std::string sse_tail;
+                ts.finalize([&](const std::string& tail, bool is_r) {
+                    sse_tail.append("data: {\"id\":\"").append(req_id)
+                        .append("\",\"object\":\"chat.completion.chunk\",\"created\":").append(std::to_string(created))
+                        .append(",\"model\":\"").append(esc_model)
+                        .append("\",\"choices\":[{\"index\":0,\"delta\":{");
+                    if (first_delta) { sse_tail.append("\"role\":\"assistant\","); first_delta = false; }
+                    sse_tail.append(is_r ? "\"reasoning_content\":\"" : "\"content\":\"")
+                        .append(json_escape(tail)).append("\"},\"finish_reason\":null}]}\n\n");
+                });
+                if (!sse_tail.empty() && !send_chunk(fd, sse_tail)) return false;
                 break;
             }
+        }
+        if (!ts.completed_tools.empty()) {
+            finish_reason = "tool_calls";
+            std::string tc_chunk = "data: {\"id\":\"" + req_id + "\",\"object\":\"chat.completion.chunk\",\"created\":" +
+                std::to_string(created) + ",\"model\":\"" + esc_model +
+                "\",\"choices\":[{\"index\":0,\"delta\":{";
+            if (first_delta) { tc_chunk.append("\"role\":\"assistant\","); first_delta = false; }
+            tc_chunk.append("\"tool_calls\":").append(format_nc_tool_calls_json(ts.completed_tools, true))
+                    .append("},\"finish_reason\":null}]}\n\n");
+            if (!send_chunk(fd, tc_chunk)) return false;
         }
         char fin[512];
         snprintf(fin, sizeof(fin),
@@ -1127,50 +1318,47 @@ static bool handle_openai_chat(int fd, ServerCtx* sc, const HttpRequest& req, bo
         pt = ev.prompt_tokens; ct = ev.cached_tokens; gt = ev.gen_tokens;
         if (ev.type == StreamEvent::TOKENS) {
             bool hit_stop = false;
-            for (int i = 0; i < ev.n_toks; ++i) {
-                int32_t tid = ev.toks[i];
-                if (tid == TOK_THINK_OPEN) {
-                    if (!in_think) { content_acc.append(detok.flush()); detok.clear(); in_think = true; }
-                    continue;
-                }
-                if (tid == TOK_THINK_CLOSE) {
-                    if (in_think) { reasoning_acc.append(detok.flush()); detok.clear(); in_think = false; }
-                    continue;
-                }
-                std::string d = detok.push_bytes(sc->detok->bytes_of(tid));
-                if (!d.empty()) {
-                    if (in_think) reasoning_acc.append(d);
-                    else {
-                        content_acc.append(d);
-                        for (const auto& st : greq->stop_strings) {
-                            size_t pos = content_acc.find(st);
-                            if (pos != std::string::npos) {
-                                content_acc.resize(pos);
-                                greq->cancelled.store(true);
-                                hit_stop = true;
-                                break;
-                            }
+            auto on_text = [&](const std::string& d, bool is_r) {
+                if (hit_stop || d.empty()) return;
+                if (is_r) {
+                    reasoning_acc.append(d);
+                } else {
+                    content_acc.append(d);
+                    for (const auto& st : greq->stop_strings) {
+                        size_t pos = content_acc.find(st);
+                        if (pos != std::string::npos) {
+                            content_acc.resize(pos);
+                            greq->cancelled.store(true);
+                            hit_stop = true;
+                            break;
                         }
-                        if (hit_stop) break;
                     }
                 }
+            };
+            for (int i = 0; i < ev.n_toks && !hit_stop; ++i) {
+                ts.push_token(ev.toks[i], sc->detok, on_text);
             }
             if (hit_stop) { finish_reason = "stop"; break; }
         } else {
             finish_reason = ev.finish_length ? "length" : "stop";
-            std::string tail = detok.flush();
-            if (!tail.empty()) (in_think ? reasoning_acc : content_acc).append(tail);
+            ts.finalize([&](const std::string& tail, bool is_r) {
+                (is_r ? reasoning_acc : content_acc).append(tail);
+            });
             break;
         }
     }
+    if (!ts.completed_tools.empty()) finish_reason = "tool_calls";
     std::string body;
-    body.reserve(content_acc.size() + reasoning_acc.size() + 384);
+    body.reserve(content_acc.size() + reasoning_acc.size() + 512);
     body.append("{\"id\":\"").append(req_id).append("\",\"object\":\"chat.completion\",\"created\":")
         .append(std::to_string(created)).append(",\"model\":\"").append(esc_model)
         .append("\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"")
         .append(json_escape(content_acc)).append("\"");
     if (!reasoning_acc.empty()) {
         body.append(",\"reasoning_content\":\"").append(json_escape(reasoning_acc)).append("\"");
+    }
+    if (!ts.completed_tools.empty()) {
+        body.append(",\"tool_calls\":").append(format_nc_tool_calls_json(ts.completed_tools, false));
     }
     body.append("},\"finish_reason\":\"").append(finish_reason)
         .append("\"}],\"usage\":{\"prompt_tokens\":").append(std::to_string(pt))

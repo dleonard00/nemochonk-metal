@@ -12,9 +12,11 @@ import sys
 from mistral_common.protocol.instruct.messages import (
     AssistantMessage,
     SystemMessage,
+    ToolMessage,
     UserMessage,
 )
 from mistral_common.protocol.instruct.request import ChatCompletionRequest
+from mistral_common.protocol.instruct.tool_calls import Function, FunctionCall, Tool, ToolCall
 from mistral_common.tokens.tokenizers.mistral import MistralTokenizer
 
 
@@ -144,24 +146,94 @@ def main():
                 if eff not in ("low", "high", "max"):
                     eff = "high"
 
-                norm_msgs = tuple((m.get("role", "user"), _extract_text(m.get("content", ""))) for m in messages)
-                ckey = ("chat", eff, norm_msgs)
+                raw_tools = body.get("tools") or None
+                raw_tool_choice = body.get("tool_choice")
+                has_tool_fields = bool(raw_tools) or any(
+                    m.get("role") == "tool" or m.get("tool_calls") for m in messages
+                )
+
+                if not has_tool_fields:
+                    norm_msgs = tuple((m.get("role", "user"), _extract_text(m.get("content", ""))) for m in messages)
+                    ckey = ("chat", eff, norm_msgs)
+                else:
+                    ckey = (
+                        "chat_tools",
+                        eff,
+                        json.dumps(messages, sort_keys=True, separators=(",", ":")),
+                        json.dumps(raw_tools, sort_keys=True, separators=(",", ":")),
+                        json.dumps(raw_tool_choice, sort_keys=True, separators=(",", ":")),
+                    )
                 ids = exact_lru.get(ckey)
                 if ids is not None:
                     exact_lru.move_to_end(ckey)
                 else:
-                    if len(norm_msgs) == 1 and norm_msgs[0][0] == "user":
-                        ids = encode_single_user_fast(norm_msgs[0][1], eff)
+                    if not has_tool_fields and len(messages) == 1 and messages[0].get("role", "user") == "user":
+                        ids = encode_single_user_fast(_extract_text(messages[0].get("content", "")), eff)
                     else:
                         mc_msgs = []
-                        for role, txt in norm_msgs:
+                        for m in messages:
+                            role = m.get("role", "user")
+                            txt = _extract_text(m.get("content", ""))
                             if role == "system":
                                 mc_msgs.append(SystemMessage(content=txt))
                             elif role == "assistant":
-                                mc_msgs.append(AssistantMessage(content=txt))
+                                tcs_in = m.get("tool_calls")
+                                if isinstance(tcs_in, list) and tcs_in:
+                                    mc_tcs = []
+                                    for tc in tcs_in:
+                                        if not isinstance(tc, dict):
+                                            continue
+                                        fn = tc.get("function") or {}
+                                        args = fn.get("arguments", "{}")
+                                        if not isinstance(args, str):
+                                            args = json.dumps(args, separators=(",", ":"))
+                                        tc_kwargs = {
+                                            "function": FunctionCall(
+                                                name=str(fn.get("name") or ""),
+                                                arguments=args,
+                                            )
+                                        }
+                                        if tc.get("id"):
+                                            tc_kwargs["id"] = str(tc["id"])
+                                        mc_tcs.append(ToolCall(**tc_kwargs))
+                                    mc_msgs.append(AssistantMessage(content=txt if txt else None, tool_calls=mc_tcs))
+                                else:
+                                    mc_msgs.append(AssistantMessage(content=txt))
+                            elif role == "tool":
+                                tm_kwargs = {"content": txt}
+                                if m.get("tool_call_id") is not None:
+                                    tm_kwargs["tool_call_id"] = str(m["tool_call_id"])
+                                if m.get("name") is not None:
+                                    tm_kwargs["name"] = str(m["name"])
+                                mc_msgs.append(ToolMessage(**tm_kwargs))
                             else:
                                 mc_msgs.append(UserMessage(content=txt))
-                        req = ChatCompletionRequest(messages=mc_msgs, reasoning_effort=eff)
+
+                        mc_tools = None
+                        if isinstance(raw_tools, list) and raw_tools:
+                            mc_tools = []
+                            for t in raw_tools:
+                                if not isinstance(t, dict):
+                                    continue
+                                fn = t.get("function") if isinstance(t.get("function"), dict) else t
+                                params = fn.get("parameters") if "parameters" in fn else fn.get("input_schema", {})
+                                mc_tools.append(
+                                    Tool(
+                                        function=Function(
+                                            name=str(fn.get("name") or ""),
+                                            description=str(fn.get("description") or ""),
+                                            parameters=params if isinstance(params, dict) else {},
+                                        )
+                                    )
+                                )
+                        req_kwargs = {"messages": mc_msgs, "reasoning_effort": eff}
+                        if mc_tools:
+                            req_kwargs["tools"] = mc_tools
+                        if isinstance(raw_tool_choice, str):
+                            tc_val = "any" if raw_tool_choice == "required" else raw_tool_choice
+                            if tc_val in ("auto", "none", "any"):
+                                req_kwargs["tool_choice"] = tc_val
+                        req = ChatCompletionRequest(**req_kwargs)
                         ids = list(tok.encode_chat_completion(req).tokens)
                     exact_lru[ckey] = ids
                     if len(exact_lru) > EXACT_CAP:
