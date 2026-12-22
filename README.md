@@ -1,5 +1,7 @@
 # nemochonk-metal
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+
 A custom bare-metal C++ and Apple Metal 4.1 (Apple's low-level GPU programming interface) inference engine and native HTTP server for Mistral's **`NemoChonk-Nano-95B-A7B-Preview`** (95.2 billion total / 6.7 billion active parameters), specifically optimized for a **single Apple M5 Ultra Mac Studio (512 GB unified memory)**. It runs the model's full native 16-bit brain floating-point (`BF16`) dense trunk, 4-bit microscaling (`MXFP4`) 512-expert Mixture-of-Experts layers, hybrid linear Gated Delta Product and sparse attention layers, and built-in Multi-Token Prediction speculative drafter with **100% mathematically lossless, bit-exact output**. *(Text-only in this release; Pixtral vision is not yet wired.)*
 
 ## Performance at a Glance
@@ -123,4 +125,4 @@ This engine builds directly on open-source research, kernels, and architectural 
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) ([the-shop/mitnc](https://github.com/the-shop/mitnc)). Model weights remain subject to their respective upstream licenses.
