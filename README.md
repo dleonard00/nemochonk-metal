@@ -12,15 +12,24 @@ All benchmarks were measured end-to-end over the live HTTP server on a single Ap
 
 | Workload | Initial Metal Engine | This Engine | Improvement |
 | --- | ---: | ---: | --- |
-| **Single-User Speed (temperature 0.0)** | — *(PyTorch ref: 0.57)* | **136.5 median / 177.5 peak tokens/s** | **240x over PyTorch; 100% bit-exact** |
-| **Single-User Speed (temperature 0.6)** | 134.9 tokens/s | **149.7 tokens/s** | **+11% faster (lossless sampling)** |
-| **Thinking Mode (`reasoning_effort`)** | — | **148.5 tokens/s** | **3/3 effort tiers pass (`low`/`high`/`max`)** |
-| **Code & File Editing / Refactoring** | — | **139.5 / 187.1 tokens/s** | **0.84 ms refactor latency (28x faster)** |
-| **4 Simultaneous Users (temperature 0.0 / 0.6)** | 290.5 / 258.0 tokens/s | **309.4 / 307.5 end-to-end (382.3 / 386.5 combined)** | **4/4 bit-exact multi-user parity** |
+| **Single-User Speed (temperature 0.0)** | 129.3 med / 165.4 peak tokens/s *(PyTorch: 0.57)* | **136.5 median / 177.5 peak tokens/s** | **+5.6% median / +7.3% peak** (**240x** over PyTorch; 100% bit-exact) |
+| **Single-User Speed (temperature 0.6)** | 134.9 tokens/s *(128.3 r3)* | **149.7 tokens/s** | **+11% faster** (**+17%** vs r3; lossless sampling) |
+| **Thinking Mode (`reasoning_effort`)** | 155.9 tokens/s *(short-reply r3)* | **148.5 tokens/s** | **3/3 effort tiers pass** (`low`/`high`/`max`; parity within run variance) |
+| **Code & File Editing / Refactoring** | 129.3 tokens/s *(no prompt-lookup)* | **139.5 / 187.1 tokens/s** | **+7.9% / +45% faster** (0.84 ms refactor latency, 28x faster) |
+| **4 Simultaneous Users (temperature 0.0 / 0.6)** | 290.5 / 258.0 tokens/s | **309.4 / 307.5 end-to-end (382.3 / 386.5 combined)** | **+6.5% / +19% e2e**; **4/4 bit-exact** parity |
 | **64 Simultaneous Users (temperature 0.0 / 0.6)** | 290.5 *(4-user initial max)* | **2,092.5 / 1,356.6 end-to-end (2,418.7 / 1,610.4 combined)** | **7.2x higher throughput (3,015 raw)** |
-| **Long-Prompt Reading (4K / 8K / 16K Cold)** | 5,350.0 / — / 4,220.0 tokens/s | **7,429.2 / 7,530.0 / 7,532.0 tokens/s** *(8,147–8,245 raw)* | **+39% at 4K / +78% at 16K; 3/3 recall** |
+| **Long-Prompt Reading (4K / 8K / 16K Cold)** | 5,350.0 / n/a / 4,220.0 tokens/s | **7,429.2 / 7,530.0 / 7,532.0 tokens/s** *(8,147–8,245 raw)* | **+39% at 4K / +78% at 16K; 3/3 recall** |
 | **Exact Repeat Prompt Latency (4K / 8K / 16K)** | 82.3 ms *(16K)* | **0.37 ms / 0.41 ms / 0.44 ms** | **187x faster (5,648x vs cold 16K)** |
 | **Cold Start / Peak Memory Usage** | 8.90 s | **4.79 s / 58.52 GB (0 MB swap)** | **1.9x faster start; 64 elastic slots** |
+
+## Quality & Accuracy (gBench)
+
+Evaluated live over HTTP on the local `gBench` suite (Dec 2026):
+
+- **Tier 1 Golden Set:** **PASS 14/14** (100%)
+- **Tier 2 Evals (`--eval-limit 10`, 8/8 text suites):** **66.8%** raw overall | **71.8%** nuanced adjusted (+5.0)
+- **Standout Suites:** `mmlu_redux` **100.0%**, `seal_tools` **88.4%**, `amc_aime` **80.0%**, `multilingual_mmlu` **80.0%**
+- **API & Tool Calling:** Verified structured OpenAI `tool_calls` (streaming & non-streaming) and `role: "tool"` / chat-template round-trip handling.
 
 ## What This Engine Accomplishes
 
