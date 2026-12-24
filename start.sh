@@ -4,16 +4,13 @@ set -euo pipefail
 export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$DIR"
+if [[ -f "$DIR/.env" ]]; then set -a; source "$DIR/.env"; set +a; fi
 
 # Model path and server configuration (override via env vars or CLI flags)
 if [[ -n "${NEMOCHONK_MODEL_DIR:-}" ]]; then
     MODEL_DIR="$NEMOCHONK_MODEL_DIR"
 elif [[ -n "${MODEL_DIR:-}" ]]; then
     MODEL_DIR="$MODEL_DIR"
-elif [[ -d "/Users/Shared/ai/models/mistralai/NemoChonk-Nano-95B-A7B-Preview" ]]; then
-    MODEL_DIR="/Users/Shared/ai/models/mistralai/NemoChonk-Nano-95B-A7B-Preview"
-elif [[ -d "$HOME/apps/ai/models/mistralai/NemoChonk-Nano-95B-A7B-Preview" ]]; then
-    MODEL_DIR="$HOME/apps/ai/models/mistralai/NemoChonk-Nano-95B-A7B-Preview"
 else
     MODEL_DIR="$HOME/models/mistralai/NemoChonk-Nano-95B-A7B-Preview"
 fi
