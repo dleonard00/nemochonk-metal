@@ -39,7 +39,8 @@ int main(int argc, char** argv) {
     nemochonk::NemoChonkEngine eng;
     uint32_t init_slots = (argc > 5 && (std::strcmp(argv[5], "--ab-r8") == 0 || std::strcmp(argv[5], "--ab-r8-wy") == 0 || std::strcmp(argv[5], "--prof-r10") == 0 || std::strcmp(argv[5], "--ab-r10") == 0)) ? 64u
                         : ((argc > 5 && std::strcmp(argv[5], "--ab-r7") == 0) ? 32u : 1u);
-    if (!eng.init(model_dir, metallib, 24576u, true, init_slots)) {
+    uint32_t test_max_ctx = std::getenv("NEMOCHONK_MAX_CTX") ? (uint32_t)std::atoi(std::getenv("NEMOCHONK_MAX_CTX")) : 1048576u;
+    if (!eng.init(model_dir, metallib, test_max_ctx, true, init_slots)) {
         fprintf(stderr, "Engine init failed!\n");
         return 1;
     }

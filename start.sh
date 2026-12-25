@@ -18,7 +18,7 @@ export MODEL_DIR
 export NEMOCHONK_MODEL_DIR="$MODEL_DIR"
 HOST="${HOST:-0.0.0.0}"
 PORT="${PORT:-8112}"
-MAX_CTX="${MAX_CTX:-24576}"
+MAX_CTX="${MAX_CTX:-1048576}"
 SLOTS="${NEMOCHONK_SLOTS:-64}"
 USE_PY="${NEMOCHONK_USE_PYTHON_SERVER:-0}"
 
@@ -35,7 +35,7 @@ Environment variables:
   MODEL_DIR / NEMOCHONK_MODEL_DIR  Path to model weights (default: \$HOME/models/mistralai/NemoChonk-Nano-95B-A7B-Preview)
   HOST                             Bind host (default: 0.0.0.0)
   PORT                             Bind port (default: 8112)
-  MAX_CTX                          Max context per slot (default: 24576)
+  MAX_CTX                          Max context per slot (default: 1048576, elastic lazy KV up to 1M native)
   NEMOCHONK_SLOTS                  Concurrent KV/GDP slots 1..64 (default: 64, elastic lazy KV)
   NEMOCHONK_USE_PYTHON_SERVER      Set 1 to fall back to legacy Python server.py (default: 0 -> native C++20 nemochonk-http)
   NEMOCHONK_BATCH_K                Batched concurrent MTP depth: 0..3 or -1 Move 37 Ragged R* (default: -1)

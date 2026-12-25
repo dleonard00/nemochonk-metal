@@ -6,6 +6,7 @@ build/
 *.o
 *.a
 *.so
+*.baseline
 
 # Python / uv environments
 .venv/

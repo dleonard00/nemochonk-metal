@@ -57,6 +57,36 @@ def main():
     prefix_lru = OrderedDict()  # prefix_str (ending in "\n\n") -> list[int]
     EXACT_CAP = 128
     PREFIX_CAP = 16
+    MAX_EXACT_TOKS = 1_500_000  # Bound per-worker cache (~16 MiB) so 8 workers never leak GiBs on 1M prompts
+    MAX_PREFIX_TOKS = 1_500_000
+    exact_toks_total = 0
+    prefix_toks_total = 0
+
+    def exact_put(key, val):
+        nonlocal exact_toks_total
+        if len(val) > MAX_EXACT_TOKS:
+            return
+        old = exact_lru.pop(key, None)
+        if old is not None:
+            exact_toks_total -= len(old)
+        exact_lru[key] = val
+        exact_toks_total += len(val)
+        while len(exact_lru) > EXACT_CAP or (exact_toks_total > MAX_EXACT_TOKS and len(exact_lru) > 1):
+            _, ev = exact_lru.popitem(last=False)
+            exact_toks_total -= len(ev)
+
+    def prefix_put(key, val):
+        nonlocal prefix_toks_total
+        if len(val) > MAX_PREFIX_TOKS:
+            return
+        old = prefix_lru.pop(key, None)
+        if old is not None:
+            prefix_toks_total -= len(old)
+        prefix_lru[key] = val
+        prefix_toks_total += len(val)
+        while len(prefix_lru) > PREFIX_CAP or (prefix_toks_total > MAX_PREFIX_TOKS and len(prefix_lru) > 1):
+            _, ev = prefix_lru.popitem(last=False)
+            prefix_toks_total -= len(ev)
 
     def encode_single_user_fast(txt: str, eff: str):
         w = wrappers.get(eff)
@@ -70,9 +100,7 @@ def main():
                     prefix_lru.move_to_end(pfx)
                 else:
                     pids = list(inner.encode(pfx, bos=False, eos=False))
-                    prefix_lru[pfx] = pids
-                    if len(prefix_lru) > PREFIX_CAP:
-                        prefix_lru.popitem(last=False)
+                    prefix_put(pfx, pids)
                 sids = list(inner.encode(sfx, bos=False, eos=False)) if sfx else []
                 return w[0] + pids + sids + w[1]
         req = ChatCompletionRequest(messages=[UserMessage(content=txt)], reasoning_effort=eff)
@@ -109,9 +137,7 @@ def main():
                     exact_lru.move_to_end(ckey)
                 else:
                     ids = list(inner.encode(pstr, bos=True, eos=False))
-                    exact_lru[ckey] = ids
-                    if len(exact_lru) > EXACT_CAP:
-                        exact_lru.popitem(last=False)
+                    exact_put(ckey, ids)
                 stop_raw = body.get("stop") or []
             else:
                 messages = list(body.get("messages") or [])
@@ -135,15 +161,23 @@ def main():
                     reasoning_effort = (
                         body.get("reasoning_effort")
                         or (body.get("extra_body") or {}).get("reasoning_effort")
+                        or (body.get("chat_template_kwargs") or {}).get("reasoning_effort")
                         or "high"
                     )
                     thinking_cfg = body.get("thinking")
                     if isinstance(thinking_cfg, dict) and thinking_cfg.get("type") == "disabled":
                         reasoning_effort = "low"
+                    ctk = body.get("chat_template_kwargs")
+                    if isinstance(ctk, dict) and ctk.get("enable_thinking") is False:
+                        reasoning_effort = "low"
                     stop_raw = body.get("stop") or []
 
                 eff = str(reasoning_effort).lower()
-                if eff not in ("low", "high", "max"):
+                if eff in ("none", "off", "false", "disabled", "minimal"):
+                    eff = "low"
+                elif eff == "xhigh":
+                    eff = "max"
+                elif eff not in ("low", "high", "max"):
                     eff = "high"
 
                 raw_tools = body.get("tools") or None
@@ -235,9 +269,7 @@ def main():
                                 req_kwargs["tool_choice"] = tc_val
                         req = ChatCompletionRequest(**req_kwargs)
                         ids = list(tok.encode_chat_completion(req).tokens)
-                    exact_lru[ckey] = ids
-                    if len(exact_lru) > EXACT_CAP:
-                        exact_lru.popitem(last=False)
+                    exact_put(ckey, ids)
 
             if isinstance(stop_raw, str):
                 stops = [stop_raw]

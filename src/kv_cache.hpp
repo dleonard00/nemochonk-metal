@@ -79,9 +79,50 @@ struct GdpLayerState {
 };
 
 struct DsaLayerCache {
-    GpuSlice k_cache;        // [max_ctx, 256] BF16
-    GpuSlice v_cache;        // [max_ctx, 256] BF16
-    GpuSlice idx_k_cache;    // [max_ctx, 128] BF16
+    MMBuffer* owner_buf = nullptr; // Dedicated per-layer buffer (<=1.25 GiB at 1M ctx); freed on elastic resize/shrink -> ZERO leak!
+    GpuSlice  k_cache;             // [max_ctx, 256] BF16
+    GpuSlice  v_cache;             // [max_ctx, 256] BF16
+    GpuSlice  idx_k_cache;         // [max_ctx, 128] BF16
+
+    static size_t calc_bytes(uint32_t ctx_len) {
+        auto al256 = [](size_t v) { return (v + 255ull) & ~255ull; };
+        const size_t k_b  = al256((size_t)ctx_len * NemoChonkConfig::DSA_HD * 2ull);
+        const size_t ik_b = al256((size_t)ctx_len * NemoChonkConfig::IDX_HD * 2ull);
+        return 2ull * k_b + ik_b;
+    }
+
+    void release(MMContext* ctx) {
+        if (owner_buf) {
+            mm_buf_free(ctx, owner_buf);
+            owner_buf = nullptr;
+        }
+        k_cache = GpuSlice{};
+        v_cache = GpuSlice{};
+        idx_k_cache = GpuSlice{};
+    }
+
+    bool resize(MMContext* ctx, uint32_t ctx_len) {
+        release(ctx);
+        if (!ctx || ctx_len == 0u) return false;
+        auto al256 = [](size_t v) { return (v + 255ull) & ~255ull; };
+        const size_t k_raw  = (size_t)ctx_len * NemoChonkConfig::DSA_HD * 2ull;
+        const size_t ik_raw = (size_t)ctx_len * NemoChonkConfig::IDX_HD * 2ull;
+        const size_t k_al   = al256(k_raw);
+        const size_t total  = 2ull * k_al + al256(ik_raw);
+        MMBuffer* b = mm_buf_alloc(ctx, total);
+        if (!b) return false;
+        owner_buf = b;
+        uint64_t ga = mm_buf_gpu_addr(b);
+        uint8_t* cp = (uint8_t*)mm_buf_contents(b);
+        k_cache     = GpuSlice{b, 0ull,       k_raw,  ga,               cp};
+        v_cache     = GpuSlice{b, k_al,       k_raw,  ga + k_al,        cp + k_al};
+        idx_k_cache = GpuSlice{b, 2ull * k_al, ik_raw, ga + 2ull * k_al, cp + 2ull * k_al};
+        return true;
+    }
+
+    size_t bytes() const {
+        return owner_buf ? mm_buf_size(owner_buf) : 0ull;
+    }
 };
 
 struct KVCacheSlot {
@@ -89,8 +130,8 @@ struct KVCacheSlot {
     DsaLayerCache dsa[NemoChonkConfig::NUM_DSA_LAYERS];
     DsaLayerCache mtp_dsa;
     GpuSlice      mtp_h_save;  // [H] BF16 (saved final_h for MTP step 0)
-    GpuSlice      mtp_pend_h;  // [16, H] BF16 exact target hidden states queued for 0.07ms MTP KV refresh
-    GpuSlice      mtp_pend_id; // [16] int32 token IDs queued for 0.07ms MTP KV refresh
+    GpuSlice      mtp_pend_h;  // [16..128, H] BF16 exact target hidden states queued for 0.07ms MTP KV refresh
+    GpuSlice      mtp_pend_id; // [16..128] int32 token IDs queued for 0.07ms MTP KV refresh
 
     uint32_t max_ctx = 0;
     uint32_t seq_len = 0;
@@ -102,6 +143,7 @@ struct KVCacheSlot {
     float    accept_ema = 0.78f;
     bool     has_mtp = false;
     bool     allocated = false;
+    bool     gdp_allocated = false;
     bool     state_dirty = false;
     uint32_t ngram_cooldown = 0;
 
@@ -109,47 +151,71 @@ struct KVCacheSlot {
     XorShift64          rng{42ull};
     PromptLookupDrafter pld;
 
-    void allocate(MetalArena& arena, uint32_t max_ctx_len, bool with_mtp, int gdp_rings = GdpLayerState::RING_SLOTS) {
-        if (allocated) {
-            if (max_ctx_len > max_ctx) {
-                // Elastic Adaptive-Capacity Upgrade: grow DSA/MTP KV caches if a long prompt lands on a short-ctx slot!
-                max_ctx = max_ctx_len;
-                for (uint32_t i = 0; i < NemoChonkConfig::NUM_DSA_LAYERS; ++i) {
-                    dsa[i].k_cache     = arena.alloc((size_t)max_ctx * NemoChonkConfig::DSA_HD * 2ull);
-                    dsa[i].v_cache     = arena.alloc((size_t)max_ctx * NemoChonkConfig::DSA_HD * 2ull);
-                    dsa[i].idx_k_cache = arena.alloc((size_t)max_ctx * NemoChonkConfig::IDX_HD * 2ull);
-                }
-                if (with_mtp) {
-                    mtp_dsa.k_cache     = arena.alloc((size_t)max_ctx * NemoChonkConfig::DSA_HD * 2ull);
-                    mtp_dsa.v_cache     = arena.alloc((size_t)max_ctx * NemoChonkConfig::DSA_HD * 2ull);
-                    mtp_dsa.idx_k_cache = arena.alloc((size_t)max_ctx * NemoChonkConfig::IDX_HD * 2ull);
-                }
-            }
-            return;
-        }
-        max_ctx = max_ctx_len;
-        has_mtp = with_mtp;
-        for (uint32_t i = 0; i < NemoChonkConfig::NUM_GDP_LAYERS; ++i) {
-            gdp[i].ring_slots = gdp_rings;
-            gdp[i].conv_ring  = arena.alloc((size_t)gdp_rings * GdpLayerState::CONV_ONE);
-            gdp[i].state_ring = arena.alloc((size_t)gdp_rings * GdpLayerState::STATE_ONE);
-        }
+    size_t dsa_bytes() const {
+        size_t tot = 0;
+        for (uint32_t i = 0; i < NemoChonkConfig::NUM_DSA_LAYERS; ++i) tot += dsa[i].bytes();
+        tot += mtp_dsa.bytes();
+        return tot;
+    }
+
+    void release_dsa(MMContext* ctx) {
+        for (uint32_t i = 0; i < NemoChonkConfig::NUM_DSA_LAYERS; ++i) dsa[i].release(ctx);
+        mtp_dsa.release(ctx);
+        max_ctx = 0;
+    }
+
+    bool resize_dsa_layers(MMContext* ctx, uint32_t new_ctx, bool with_mtp) {
+        // Free old buffers FIRST so peak wired memory never spikes during tier upgrade/shrink!
+        release_dsa(ctx);
         for (uint32_t i = 0; i < NemoChonkConfig::NUM_DSA_LAYERS; ++i) {
-            dsa[i].k_cache     = arena.alloc((size_t)max_ctx * NemoChonkConfig::DSA_HD * 2ull);
-            dsa[i].v_cache     = arena.alloc((size_t)max_ctx * NemoChonkConfig::DSA_HD * 2ull);
-            dsa[i].idx_k_cache = arena.alloc((size_t)max_ctx * NemoChonkConfig::IDX_HD * 2ull);
+            if (!dsa[i].resize(ctx, new_ctx)) {
+                release_dsa(ctx);
+                return false;
+            }
         }
         if (with_mtp) {
-            mtp_dsa.k_cache     = arena.alloc((size_t)max_ctx * NemoChonkConfig::DSA_HD * 2ull);
-            mtp_dsa.v_cache     = arena.alloc((size_t)max_ctx * NemoChonkConfig::DSA_HD * 2ull);
-            mtp_dsa.idx_k_cache = arena.alloc((size_t)max_ctx * NemoChonkConfig::IDX_HD * 2ull);
+            if (!mtp_dsa.resize(ctx, new_ctx)) {
+                release_dsa(ctx);
+                return false;
+            }
         }
-        mtp_h_save  = arena.alloc((size_t)NemoChonkConfig::H * 2ull);
-        size_t pend_cap = (gdp_rings > GdpLayerState::BATCH_RING_SLOTS) ? 128ull : 16ull;
-        mtp_pend_h  = arena.alloc(pend_cap * NemoChonkConfig::H * 2ull);
-        mtp_pend_id = arena.alloc(pend_cap * sizeof(int32_t));
-        mtp_pend_cap = (uint32_t)pend_cap;
+        max_ctx = new_ctx;
+        return true;
+    }
+
+    bool allocate(MMContext* ctx, MetalArena& gdp_arena, uint32_t max_ctx_len, bool with_mtp,
+                  int gdp_rings = GdpLayerState::RING_SLOTS) {
+        if (allocated) {
+            if (max_ctx_len > max_ctx) {
+                // Leak-Free Elastic Adaptive-Capacity Upgrade: frees old DSA buffers before allocating new tier!
+                return resize_dsa_layers(ctx, max_ctx_len, has_mtp);
+            }
+            return true;
+        }
+        has_mtp = with_mtp;
+        if (!gdp_allocated) {
+            for (uint32_t i = 0; i < NemoChonkConfig::NUM_GDP_LAYERS; ++i) {
+                gdp[i].ring_slots = gdp_rings;
+                gdp[i].conv_ring  = gdp_arena.alloc((size_t)gdp_rings * GdpLayerState::CONV_ONE);
+                gdp[i].state_ring = gdp_arena.alloc((size_t)gdp_rings * GdpLayerState::STATE_ONE);
+            }
+            mtp_h_save  = gdp_arena.alloc((size_t)NemoChonkConfig::H * 2ull);
+            size_t pend_cap = (gdp_rings > GdpLayerState::BATCH_RING_SLOTS) ? 128ull : 16ull;
+            mtp_pend_h  = gdp_arena.alloc(pend_cap * NemoChonkConfig::H * 2ull);
+            mtp_pend_id = gdp_arena.alloc(pend_cap * sizeof(int32_t));
+            mtp_pend_cap = (uint32_t)pend_cap;
+            gdp_allocated = true;
+        }
+        if (!resize_dsa_layers(ctx, max_ctx_len, with_mtp)) {
+            return false;
+        }
         allocated = true;
+        return true;
+    }
+
+    bool shrink_dsa(MMContext* ctx, uint32_t target_ctx_len) {
+        if (!allocated || target_ctx_len >= max_ctx) return false;
+        return resize_dsa_layers(ctx, target_ctx_len, has_mtp);
     }
 
     void reset() {

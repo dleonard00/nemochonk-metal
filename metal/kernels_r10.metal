@@ -1019,7 +1019,9 @@ kernel void dsa_indexer_topk_r10(
                 if (exact_tie_fit) {
                     if (eidx < rem_k2) dst[gt_base_lim + eidx] = (int32_t)j;
                 } else if (eidx < 256u) {
-                    atomic_store_explicit(&hist[eidx], (lo10 << 16u) | (j & 0xFFFFu), memory_order_relaxed);
+                    // Store 10-bit lower key in hist[0..255] and full 32-bit token index j in hist[256..511] (zero extra TG mem, supports >65K..1M+ ctx!)
+                    atomic_store_explicit(&hist[eidx], lo10, memory_order_relaxed);
+                    atomic_store_explicit(&hist[256u + eidx], j, memory_order_relaxed);
                 }
             }
             out_base += atomic_load_explicit(&out_cnt, memory_order_relaxed);
@@ -1036,15 +1038,14 @@ kernel void dsa_indexer_topk_r10(
                     uint best_lo = 0u;
                     bool found = false;
                     for (uint i = 0u; i < n_eq; ++i) {
-                        uint pk = atomic_load_explicit(&hist[i], memory_order_relaxed);
-                        uint lo = pk >> 16u;
+                        uint lo = atomic_load_explicit(&hist[i], memory_order_relaxed);
                         if (lo < prev_max && (!found || lo > best_lo)) { best_lo = lo; found = true; }
                     }
                     if (!found) break;
                     for (uint i = 0u; i < n_eq && wrote < rem_k2; ++i) {
-                        uint pk = atomic_load_explicit(&hist[i], memory_order_relaxed);
-                        if ((pk >> 16u) == best_lo) {
-                            dst[gt_base_lim + wrote++] = (int32_t)(pk & 0xFFFFu);
+                        uint lo = atomic_load_explicit(&hist[i], memory_order_relaxed);
+                        if (lo == best_lo) {
+                            dst[gt_base_lim + wrote++] = (int32_t)atomic_load_explicit(&hist[256u + i], memory_order_relaxed);
                         }
                     }
                     prev_max = best_lo;

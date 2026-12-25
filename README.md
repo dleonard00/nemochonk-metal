@@ -2,7 +2,7 @@
 
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 
-A custom bare-metal C++ and Apple Metal 4.1 (Apple's low-level GPU programming interface) inference engine and native HTTP server for Mistral's **`NemoChonk-Nano-95B-A7B-Preview`** (95.2 billion total / 6.7 billion active parameters), specifically optimized for a **single Apple M5 Ultra Mac Studio (512 GB unified memory)**. It runs the model's full native 16-bit brain floating-point (`BF16`) dense trunk, 4-bit microscaling (`MXFP4`) 512-expert Mixture-of-Experts layers, hybrid linear Gated Delta Product and sparse attention layers, and built-in Multi-Token Prediction speculative drafter with **100% mathematically lossless, bit-exact output**. *(Text-only in this release; Pixtral vision is not yet wired.)*
+A custom bare-metal C++ and Apple Metal 4.1 (Apple's low-level GPU programming interface) inference engine and native HTTP server for Mistral's **`NemoChonk-Nano-95B-A7B-Preview`** (95.2 billion total / 6.7 billion active parameters), specifically optimized for a **single Apple M5 Ultra Mac Studio (512 GB unified memory)**. It runs the model's full native **1,048,576-token (1M)** context window, full native 16-bit brain floating-point (`BF16`) dense trunk, 4-bit microscaling (`MXFP4`) 512-expert Mixture-of-Experts layers, hybrid linear Gated Delta Product and sparse attention layers, and built-in Multi-Token Prediction speculative drafter with **100% mathematically lossless, bit-exact output**. *(Text-only in this release; Pixtral vision is not yet wired.)*
 
 ## Performance at a Glance
 
@@ -19,8 +19,22 @@ All benchmarks were measured end-to-end over the live HTTP server on a single Ap
 | **4 Simultaneous Users (temperature 0.0 / 0.6)** | 290.5 / 258.0 tokens/s | **309.4 / 307.5 end-to-end (382.3 / 386.5 combined)** | **+6.5% / +19% e2e**; **4/4 bit-exact** parity |
 | **64 Simultaneous Users (temperature 0.0 / 0.6)** | 290.5 *(4-user initial max)* | **2,092.5 / 1,356.6 end-to-end (2,418.7 / 1,610.4 combined)** | **7.2x higher throughput (3,015 raw)** |
 | **Long-Prompt Reading (4K / 8K / 16K Cold)** | 5,350.0 / n/a / 4,220.0 tokens/s | **7,429.2 / 7,530.0 / 7,532.0 tokens/s** *(8,147–8,245 raw)* | **+39% at 4K / +78% at 16K; 3/3 recall** |
-| **Exact Repeat Prompt Latency (4K / 8K / 16K)** | 82.3 ms *(16K)* | **0.37 ms / 0.41 ms / 0.44 ms** | **187x faster (5,648x vs cold 16K)** |
-| **Cold Start / Peak Memory Usage** | 8.90 s | **4.79 s / 58.52 GB (0 MB swap)** | **1.9x faster start; 64 elastic slots** |
+| **Full Native 1M Context (64K → 1.01M Cold)** | 24,576 token cap | **7,236 → 3,230 tok/s prefill / 147.1 → 35.6 tok/s decode** | **42.7x context (4/4 strict NIAH PASS up to 1,011,283 tok)** |
+| **Exact Repeat Prompt Latency (4K–16K / 991K)** | 82.3 ms *(16K)* | **0.37–0.44 ms (4K–16K) / 0.24 s (991K)** | **187x–5,648x (16K) / 1,268x faster at 1M** |
+| **Cold Start / Memory Footprint** | 8.90 s | **4.61 s / 56.6 GiB cold RSS (69.0→121.0 GiB phys at 1M, 0 MB swap)** | **1.9x faster start; 64 elastic 1M slots** |
+
+### Verified Full Native 1,048,576 (1M) Context Ladder
+
+Measured live over HTTP (`max_ctx=1,048,576`, `slots=64`, strict verbatim answer-content recall at 50% depth, 0.00 MB swap growth):
+
+| Tier | Actual Prompt Tokens | Recall | Cold Prefill (TTFT) | Post-Prefill Decode | Server RSS / Peak Phys Footprint |
+| --- | ---: | :---: | ---: | ---: | ---: |
+| **64K** | 64,104 | **PASS** | **7,235.8 tok/s** *(8.86 s)* | **147.1 tok/s** | 57.4 GiB / 121.0 GiB |
+| **256K** | 259,208 | **PASS** | **5,898.4 tok/s** *(43.95 s)* | **91.0 tok/s** | 57.4 GiB / 121.0 GiB |
+| **512K** | 499,329 | **PASS** | **4,839.3 tok/s** *(103.18 s)* | **68.8 tok/s** | 57.4 GiB / 121.0 GiB |
+| **1M** | **1,011,283** | **PASS** | **3,229.8 tok/s** *(313.11 s)* | **35.6 tok/s** | 57.4 GiB / 121.0 GiB *(0.00 MB swap)* |
+
+Back-to-back A/B against the prior 24K server confirmed **zero short-context regression** across every regime: **99.1%** single-user `T=0.0` retention (6/6 bit-exact parity), **98.3%** `T=0.6` retention, **98.9–100.2%** concurrent `c4–c64` retention (`1,525 agg / 1,939 sum tok/s` at `c64` on the verification suite), **99.6–99.9%** cold 4K/16K prefill retention, identical **56.6 GiB** cold RSS, and a **`0.24 s`** warm prefix-cache hit on a **991,431-token** repeat prompt (**1,268x** faster than cold 1M).
 
 ## Quality & Accuracy (gBench)
 
@@ -29,21 +43,22 @@ Evaluated live over HTTP on the local `gBench` suite (Dec 2026):
 - **Tier 1 Golden Set:** **PASS 14/14** (100%)
 - **Tier 2 Evals (`--eval-limit 10`, 8/8 text suites):** **66.8%** raw overall | **71.8%** nuanced adjusted (+5.0)
 - **Standout Suites:** `mmlu_redux` **100.0%**, `seal_tools` **88.4%**, `amc_aime` **80.0%**, `multilingual_mmlu` **80.0%**
-- **API & Tool Calling:** Verified structured OpenAI `tool_calls` (streaming & non-streaming) and `role: "tool"` / chat-template round-trip handling.
+- **API, Reasoning & Protocol Parity:** Verified **3/3** structured OpenAI `tool_calls` (streaming, non-streaming, and `role: "tool"` round-trip), **3/3** `reasoning_effort` levels (`low`/`high`/`max`, plus `reasoning_effort: "none"` and `chat_template_kwargs.enable_thinking: false` compatibility), Anthropic `/v1/messages` (streaming & non-streaming), OpenAI `/v1/completions`, **3/3** clean HTTP `400` over-context guards (`1.21M` tokens rejected in `0.3–0.4 s`), and 10-second SSE keep-alive heartbeats during multi-minute 1M streaming prefills.
 
 ## What This Engine Accomplishes
 
-- **Full-Precision 95B Hybrid Inference at Over 7,500 Tokens/s Prompt Reading:** Runs NemoChonk-Nano's 40-block hybrid architecture — combining 32 Gated Delta Product linear-attention layers, 8 DeepSeek Sparse Attention layers, and 512-expert Mixture-of-Experts — at **7,429–7,532 tokens/s** over HTTP (**8,147–8,245 tokens/s** raw) with **3/3 16K Needle-in-a-Haystack recall**.
+- **Full Native 1M Context & Over 7,500 Tokens/s Prompt Reading:** Runs NemoChonk-Nano's 40-block hybrid architecture — combining 32 Gated Delta Product linear-attention layers, 8 DeepSeek Sparse Attention layers, and 512-expert Mixture-of-Experts — across its entire native **1,048,576-token** window at **7,236–7,532 tokens/s** (4K–64K) and **3,230 tokens/s** at **1,011,283 tokens** with **4/4 strict-content Needle-in-a-Haystack recall** and **0.00 MB swap**.
 - **100% Bit-Exact Lossless Output:** Matches the exact PyTorch reference token-for-token across deterministic single-user generation, speculative tree verification, 4-user and 64-user batches, and exact repeat-prompt caching, with mathematically exact stochastic verification at non-zero temperatures.
-- **Sub-Millisecond Repeat Prompts & 64-User Scaling:** Answers repeated 4K, 8K, and 16K prompts in **0.37–0.44 ms** and scales smoothly to **64 simultaneous users** (**2,092.5 tokens/s** end-to-end, **2,418.7 tokens/s** combined) inside **58.52 GB** of memory with **0 MB swap** and **zero GPU errors**.
-- **Native C++ Server with Zero-Xcode Metal 4.1 Fallback:** Boots in **4.79 seconds** with official Mistral Tekken tokenization, `reasoning_effort` support (`low`/`high`/`max`), and OpenAI (`/v1/chat/completions`, `/v1/completions`) plus Anthropic (`/v1/messages`) streaming and non-streaming APIs.
+- **Sub-Millisecond Short Repeats, 0.24 s 1M Cache Hits & 64-User Scaling:** Answers repeated 4K–16K prompts in **0.37–0.44 ms**, repeated **991K-token** prompts in **0.24 s** (**1,268x** speedup), and scales smoothly to **64 simultaneous users** with zero cold-memory growth (**56.6 GiB** cold RSS, **69.0→121.0 GiB** peak `phys_footprint` under 1M + `c64` stress, **0 MB swap**).
+- **Native C++ Server with Zero-Xcode Metal 4.1 Fallback:** Boots in **4.61 seconds** with official Mistral Tekken tokenization, `reasoning_effort` support (`low`/`high`/`max` + `none`/`enable_thinking=false` compatibility), clean HTTP `400` context-length validation, and OpenAI (`/v1/chat/completions`, `/v1/completions`) plus Anthropic (`/v1/messages`) streaming and non-streaming APIs.
 
 ## How We Achieved These Improvements
 
-- **Parallel Chunkwise Matrix-Accelerated Linear Attention:** Replacing the sequential per-token Householder recurrence in all 32 Gated Delta Product layers with an exact two-stage chunkwise matrix formulation — including block-parallel triangular matrix inversion (a **10.3x** shorter critical path) and 96-group full-80-core scans — propelled cold 16K prompt reading from **4,220** to **7,532 tokens/s** (**8,147 tokens/s** raw).
-- **Direct-Gather Mixture-of-Experts & Lock-Free Sparse Attention:** Compact 8.5 KB direct-gather 4-bit Mixture-of-Experts kernels eliminate intermediate memory copies across 512 experts, while a lock-free 3-pass 11-bit radix top-2048 indexer and shared-memory multi-query attention cut sparse-attention latency by **53%–74%**.
+- **Elastic 64-Slot 1M Sparse KV & 32-Bit Radix Indexer:** Each sparse-attention layer manages its own dedicated elastic Metal buffer (growing lazily across `4K → 24K → 64K → 128K → 256K → 512K → 1M` tiers and shrinking idle slots under a soft `64 GiB` budget), keeping cold RSS flat at **56.6 GiB**. Fixing 16-bit tie-break truncation in the 3-pass 11-bit radix top-2048 indexer enables exact 32-bit indexing past 65,536 tokens with zero extra threadgroup memory, while sub-batched NAX prefill caps indexer score scratch at a fixed 768 MiB inside shared scratch space.
+- **Parallel Chunkwise Matrix-Accelerated Linear Attention:** Replacing the sequential per-token Householder recurrence in all 32 Gated Delta Product layers with an exact two-stage chunkwise matrix formulation — including block-parallel triangular matrix inversion (a **10.3x** shorter critical path) and 96-group full-80-core scans — propelled cold 16K prompt reading from **4,220** to **7,532 tokens/s** (**8,147 tokens/s** raw) and sustains **3,230 tokens/s** across a full **1.01M-token** prompt.
+- **Direct-Gather Mixture-of-Experts & Lock-Free Sparse Attention:** Compact 8.5 KB direct-gather 4-bit Mixture-of-Experts kernels eliminate intermediate memory copies across 512 experts, while the lock-free 3-pass 11-bit radix top-2048 indexer and shared-memory multi-query attention cut sparse-attention latency by **53%–74%**.
 - **Zero-Replay Speculative Trees & Batched Multi-Token Prediction:** Keeping a small ring buffer of Gated Delta Product states lets rejected speculative branches roll back in constant time with zero layer replay. Combined with a compact 4-bit draft output head (up to **86.5%** faster at 64 users), batched ragged GPU kernels eliminating over 5,600 serial launches per step, and escalating prompt-lookup decoding up to 127 tokens, both single-user and 64-user speeds surged.
-- **Deferred Sub-Millisecond Exact-Repeat Cache & Parallel Tokenization:** Post-first-token prefix snapshots combined with asynchronous GPU memory restoration let exact repeated prompts reply in **0.37–0.44 ms** (**5,648x** faster than cold 16K). On the CPU side, an 8-worker parallel tokenizer pool, exact-body prefix caching, and 8-thread parallel stochastic verification eliminate host bottlenecks during 64-user bursts.
+- **Sub-Millisecond Short Cache, Chunked 12 GiB 1M Prefix Cache & Parallel Tokenization:** A 4-slot hot pool handles repeated 4K–16K prompts in **0.37–0.44 ms** (**5,648x** faster than cold 16K), while a separate chunked 12 GiB dynamic long-prefix cache restores **991K-token** contexts in **0.24 s** (**1,268x** faster than cold 1M). On the host side, an 8-worker token-budgeted tokenizer pool, 10-second SSE keep-alives, and 8-thread parallel stochastic verification eliminate CPU and socket bottlenecks from `c64` bursts to full 1M streaming prefills.
 
 ## Development Methodology
 
@@ -77,7 +92,7 @@ make metallib && make all
 # 2. Create an isolated Python environment with uv
 uv sync
 
-# 3. Start in the background (default port 8112, 64 elastic slots)
+# 3. Start in the background (default port 8112, 1,048,576 native context, 64 elastic slots)
 MODEL_DIR="$HOME/models/mistralai/NemoChonk-Nano-95B-A7B-Preview" ./start.sh start
 
 # Check status, inspect health, or stop

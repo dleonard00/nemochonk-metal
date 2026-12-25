@@ -406,9 +406,10 @@ class EngineServer:
                 slot = free_slots.pop(0)
                 req.slot = slot
                 n_ids = len(req.prompt_ids)
-                if n_ids >= self.args.max_ctx - 8:
-                    req.prompt_ids = req.prompt_ids[-(self.args.max_ctx - 16):]
+                if n_ids >= self.args.max_ctx - 24:
+                    req.prompt_ids = req.prompt_ids[-(self.args.max_ctx - 24):]
                     n_ids = len(req.prompt_ids)
+                req.max_tokens = min(req.max_tokens, max(1, self.args.max_ctx - n_ids - 16))
                 ids_arr = array.array("i", req.prompt_ids)
                 ids_buf = (ctypes.c_int32 * n_ids).from_buffer(ids_arr)
                 cached_out = ctypes.c_uint32(0)
@@ -966,7 +967,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--host", default=os.environ.get("HOST", "0.0.0.0"), help="Bind host (default: 0.0.0.0, env: HOST)")
     p.add_argument("--port", type=int, default=int(os.environ.get("PORT", "8112")), help="Bind port (default: 8112, env: PORT)")
     p.add_argument("--slots", type=int, default=int(os.environ.get("NEMOCHONK_SLOTS", "4")), help="Number of concurrent KV/GDP slots (default: 4)")
-    p.add_argument("--max-ctx", type=int, default=int(os.environ.get("MAX_CTX", "24576")), help="Max context length per slot (default: 24576, env: MAX_CTX)")
+    p.add_argument("--max-ctx", type=int, default=int(os.environ.get("MAX_CTX", "1048576")), help="Max context length per slot (default: 1048576, env: MAX_CTX)")
     p.add_argument("--mtp-depth", type=int, default=int(os.environ.get("NEMOCHONK_MTP_DEPTH", "3")), help="Base MTP speculative depth (default: 3)")
     p.add_argument("--batch-k", type=int, default=int(os.environ.get("NEMOCHONK_BATCH_K", "-1")),
                    help="0=Batched AR, 1..3=Batched K-step MTP (B=(K+1)*n_slots), -1=Adaptive Bayes-optimal K*")

@@ -197,10 +197,13 @@ class TokenizerClient {
 public:
     static constexpr int N_WORKERS = 8;
     static constexpr size_t CACHE_CAP = 64;
+    static constexpr size_t CACHE_MAX_BYTES = 32ull << 20;      // Cap C++ tokenizer body LRU <= 32 MiB
+    static constexpr size_t CACHE_MAX_ENTRY_BYTES = 16ull << 20; // Allow caching up to 1M-token exact repeat (~11 MiB)
     TokenizerWorker workers_[N_WORKERS];
     std::atomic<uint32_t> rr_{0};
     int n_active_ = 0;
     std::mutex cache_mu_;
+    size_t cache_bytes_ = 0;
     std::list<std::pair<std::string, ParsedPrompt>> cache_lru_;
 
     ~TokenizerClient() { stop(); }
@@ -289,7 +292,7 @@ public:
         workers_[picked].mu_.unlock();
 
         if (!ok_io || resp.empty()) { res.error = "empty tokenizer response"; return res; }
-        if (resp.find("\"error\"") != std::string::npos) {
+        if (resp.rfind("{\"error\":", 0) == 0) {
             res.error = resp;
             return res;
         }
@@ -357,9 +360,18 @@ public:
         }
         res.ok = !res.ids.empty();
         if (res.ok) {
-            std::lock_guard<std::mutex> lk(cache_mu_);
-            cache_lru_.emplace_front(std::move(ckey), res);
-            if (cache_lru_.size() > CACHE_CAP) cache_lru_.pop_back();
+            const size_t entry_bytes = ckey.size() + res.ids.size() * sizeof(int32_t);
+            if (entry_bytes <= CACHE_MAX_ENTRY_BYTES) {
+                std::lock_guard<std::mutex> lk(cache_mu_);
+                cache_lru_.emplace_front(std::move(ckey), res);
+                cache_bytes_ += entry_bytes;
+                while (cache_lru_.size() > CACHE_CAP || (cache_bytes_ > CACHE_MAX_BYTES && cache_lru_.size() > 1u)) {
+                    const auto& bk = cache_lru_.back();
+                    size_t bk_bytes = bk.first.size() + bk.second.ids.size() * sizeof(int32_t);
+                    cache_bytes_ = (cache_bytes_ >= bk_bytes) ? (cache_bytes_ - bk_bytes) : 0ull;
+                    cache_lru_.pop_back();
+                }
+            }
         }
         return res;
     }
@@ -404,6 +416,16 @@ struct GenRequest {
         q.pop_front();
         return true;
     }
+
+    bool pop_event_for(StreamEvent& out, int timeout_ms) {
+        std::unique_lock<std::mutex> lk(q_mu);
+        if (!q_cv.wait_for(lk, std::chrono::milliseconds(timeout_ms), [&]() { return !q.empty(); })) {
+            return false;
+        }
+        out = q.front();
+        q.pop_front();
+        return true;
+    }
 };
 
 struct ActiveSlot {
@@ -421,7 +443,7 @@ class NativeEngineWorker {
 public:
     NemoChonkEngine* eng = nullptr;
     uint32_t max_slots = NemoChonkEngine::MAX_SLOTS;
-    uint32_t max_ctx   = 24576u;
+    uint32_t max_ctx   = 1048576u;
     int      mtp_depth = 3;
     int      batch_k   = -1;
     bool     use_q4_head = true;
@@ -501,7 +523,9 @@ private:
             }
             ev.toks[ev.n_toks++] = t;
             as.gen_tokens++;
-            if ((int)as.gen_tokens >= as.req->max_tokens) {
+            const auto& slot_kv = eng->slot(as.slot_id);
+            if ((int)as.gen_tokens >= as.req->max_tokens ||
+                (slot_kv.max_ctx > 0u && slot_kv.seq_len + 1u >= slot_kv.max_ctx)) {
                 done = true;
                 fin_len = true;
                 break;
@@ -573,34 +597,61 @@ private:
             }
             if (stop_flag.load()) break;
 
-            // Elastic capacity-aware slot selector (matches long prompts to full-ctx slots & avoids unnecessary upgrades!)
-            auto pick_free_slot = [&](uint32_t need_ctx) -> uint32_t {
+            // Multi-tier elastic capacity-aware slot selector:
+            // - Single-user c1 prefers Slot 0 (18-ring PLD + keeps long context localized to Slot 0)
+            // - Concurrent batches match smallest sufficient tier -> unallocated -> upgrade, and
+            //   reclaim idle oversized free slots if total DSA KV exceeds kv_budget_bytes!
+            auto pick_free_slot = [&](uint32_t need_ctx, bool prefer_slot0) -> uint32_t {
                 size_t best_i = 0;
-                int best_score = -1000000;
-                for (size_t i = 0; i < free_slots.size(); ++i) {
-                    uint32_t sid = free_slots[i];
-                    uint32_t cap = eng->slot_capacity(sid);
-                    int sc = 0;
-                    if (need_ctx > 4096u) {
-                        if (cap >= need_ctx) sc = 10000 - (int)sid;
-                        else if (cap == 0u)  sc = 5000 - (int)sid;
-                        else                 sc = 1000 - (int)sid;
-                    } else {
-                        if (cap > 0u && cap <= 4096u) sc = 10000 - (int)sid;
-                        else if (cap > 4096u)         sc = 8000 - (int)sid;
-                        else                          sc = 5000 - (int)sid;
+                if (prefer_slot0) {
+                    for (size_t i = 0; i < free_slots.size(); ++i) {
+                        if (free_slots[i] == 0u) {
+                            best_i = i;
+                            goto picked;
+                        }
                     }
-                    if (sc > best_score) { best_score = sc; best_i = i; }
                 }
+                {
+                    int64_t best_score = INT64_MIN;
+                    for (size_t i = 0; i < free_slots.size(); ++i) {
+                        uint32_t sid = free_slots[i];
+                        uint32_t cap = eng->slot_capacity(sid);
+                        int64_t sc = 0;
+                        if (cap >= need_ctx) {
+                            // Prefer tightest already-allocated fit (avoid wasting 1M slot on a 4K request)
+                            sc = 3000000000LL - (int64_t)cap - (int64_t)sid;
+                        } else if (cap == 0u) {
+                            // Next prefer virgin unallocated slot (allocates directly to target tier)
+                            sc = 2000000000LL - (int64_t)sid;
+                        } else {
+                            // Last resort: upgrade largest already-allocated undersized slot
+                            sc = 1000000000LL + (int64_t)cap - (int64_t)sid;
+                        }
+                        if (sc > best_score) { best_score = sc; best_i = i; }
+                    }
+                }
+            picked:
                 uint32_t sid = free_slots[best_i];
                 free_slots.erase(free_slots.begin() + (ptrdiff_t)best_i);
+                // Reclaim idle oversized free slots if total DSA KV exceeds soft budget before growing!
+                if (eng->slot_capacity(sid) < need_ctx && eng->total_dsa_kv_bytes() > eng->kv_budget_bytes()) {
+                    bool shrunk_any = false;
+                    for (uint32_t fsid : free_slots) {
+                        if (eng->shrink_slot_to_base(fsid, false)) shrunk_any = true;
+                        if (eng->total_dsa_kv_bytes() <= eng->kv_budget_bytes()) break;
+                    }
+                    if (shrunk_any) eng->commit_residency();
+                }
                 return sid;
             };
 
             // Prefill newly admitted requests: pack cold short bursts into ONE prefill_batch_cold pass!
             std::vector<std::shared_ptr<GenRequest>> cold_reqs;
+            std::vector<uint32_t> cold_needs;
             std::vector<std::shared_ptr<GenRequest>> single_reqs;
+            std::vector<uint32_t> single_needs;
             uint32_t cold_tot = 0u;
+            const uint32_t max_prompt = (max_ctx > 24u) ? (max_ctx - 24u) : 1u;
             for (auto& req : batch_new) {
                 if (req->cancelled.load(std::memory_order_relaxed)) {
                     StreamEvent de{};
@@ -609,36 +660,46 @@ private:
                     req->push_event(de);
                     continue;
                 }
-                if (req->prompt_ids.size() >= max_ctx - 8u) {
-                    size_t keep = max_ctx - 16u;
-                    req->prompt_ids.erase(req->prompt_ids.begin(), req->prompt_ids.end() - (ptrdiff_t)keep);
+                if (req->prompt_ids.size() > max_prompt) {
+                    req->prompt_ids.erase(req->prompt_ids.begin(), req->prompt_ids.end() - (ptrdiff_t)max_prompt);
                 }
                 uint32_t plen = (uint32_t)req->prompt_ids.size();
+                uint32_t max_out_room = (max_ctx > plen + 16u) ? (max_ctx - plen - 16u) : 1u;
+                if ((uint32_t)req->max_tokens > max_out_room) {
+                    req->max_tokens = (int)max_out_room;
+                }
+                uint32_t need_ctx = std::min(max_ctx, plen + (uint32_t)req->max_tokens + 16u);
                 if (batch_new.size() >= 2u && plen <= 512u && cold_tot + plen <= 8192u &&
                     !eng->has_prefix_hit(req->prompt_ids)) {
                     cold_reqs.push_back(req);
+                    cold_needs.push_back(need_ctx);
                     cold_tot += plen;
                 } else {
                     single_reqs.push_back(req);
+                    single_needs.push_back(need_ctx);
                 }
             }
             if (cold_reqs.size() == 1u) {
                 single_reqs.push_back(std::move(cold_reqs[0]));
+                single_needs.push_back(cold_needs[0]);
                 cold_reqs.clear();
+                cold_needs.clear();
             }
             if (cold_reqs.size() >= 2u) {
                 uint32_t nc = (uint32_t)cold_reqs.size();
                 uint32_t c_slots[NemoChonkEngine::MAX_SLOTS];
+                uint32_t c_needs[NemoChonkEngine::MAX_SLOTS];
                 const std::vector<int32_t>* c_prompts[NemoChonkEngine::MAX_SLOTS];
                 SampleParams c_sps[NemoChonkEngine::MAX_SLOTS];
                 PrefillResult c_res[NemoChonkEngine::MAX_SLOTS];
                 for (uint32_t i = 0; i < nc; ++i) {
-                    uint32_t sid = pick_free_slot((uint32_t)cold_reqs[i]->prompt_ids.size() + 2048u);
+                    uint32_t sid = pick_free_slot(cold_needs[i], false);
                     c_slots[i] = sid;
+                    c_needs[i] = cold_needs[i];
                     c_prompts[i] = &cold_reqs[i]->prompt_ids;
                     c_sps[i] = cold_reqs[i]->sp;
                 }
-                eng->prefill_batch_cold(c_slots, c_prompts, c_sps, nc, mtp_depth > 0, c_res);
+                eng->prefill_batch_cold(c_slots, c_prompts, c_sps, nc, mtp_depth > 0, c_res, c_needs);
                 for (uint32_t i = 0; i < nc; ++i) {
                     ActiveSlot as{};
                     as.slot_id = c_slots[i];
@@ -654,9 +715,12 @@ private:
                     }
                 }
             }
-            for (auto& req : single_reqs) {
-                uint32_t sid = pick_free_slot((uint32_t)req->prompt_ids.size() + 2048u);
-                PrefillResult pf = eng->prefill_slot(sid, req->prompt_ids, req->sp, mtp_depth > 0, true, true, true);
+            const bool is_solo_c1 = (active.empty() && cold_reqs.empty() && single_reqs.size() == 1u);
+            for (size_t ri = 0; ri < single_reqs.size(); ++ri) {
+                auto& req = single_reqs[ri];
+                uint32_t need_ctx = single_needs[ri];
+                uint32_t sid = pick_free_slot(need_ctx, is_solo_c1);
+                PrefillResult pf = eng->prefill_slot(sid, req->prompt_ids, req->sp, mtp_depth > 0, true, true, true, need_ctx);
                 ActiveSlot as{};
                 as.slot_id = sid;
                 as.req = req;
@@ -890,8 +954,9 @@ struct HttpRequest {
 };
 
 static bool read_http_request(int fd, std::string& buf, HttpRequest& req) {
+    static constexpr size_t MAX_HTTP_BODY_BYTES = 256ull << 20; // 256 MiB safe cap (1M-token JSON is ~5-10 MiB)
     size_t hdr_end = std::string::npos;
-    char tmp[8192];
+    char tmp[65536];
     while ((hdr_end = buf.find("\r\n\r\n")) == std::string::npos) {
         ssize_t r = ::recv(fd, tmp, sizeof(tmp), 0);
         if (r <= 0) return false;
@@ -967,8 +1032,11 @@ static bool read_http_request(int fd, std::string& buf, HttpRequest& req) {
             }
             req.body.append(buf, 0, csz);
             buf.erase(0, csz + 2);
+            if (req.body.size() > MAX_HTTP_BODY_BYTES) return false;
         }
     } else if (content_length > 0) {
+        if (content_length > MAX_HTTP_BODY_BYTES) return false;
+        if (buf.capacity() < content_length) buf.reserve(content_length);
         while (buf.size() < content_length) {
             ssize_t r = ::recv(fd, tmp, sizeof(tmp), 0);
             if (r <= 0) return false;
@@ -1198,12 +1266,35 @@ struct NemoChonkTokenState {
     }
 };
 
+static bool check_prompt_ctx_limit(int fd, ServerCtx* sc, const HttpRequest& req, size_t n_toks, bool is_anthropic, bool& sent_ok) {
+    const uint32_t max_ctx = sc->worker->max_ctx;
+    const uint32_t max_prompt = (max_ctx > 24u) ? (max_ctx - 24u) : 1u;
+    if (n_toks <= (size_t)max_prompt) return true;
+    char msg[512];
+    if (is_anthropic) {
+        snprintf(msg, sizeof(msg),
+            "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\","
+            "\"message\":\"prompt is too long: %zu tokens > %u maximum (max_ctx=%u)\"}}",
+            n_toks, max_prompt, max_ctx);
+    } else {
+        snprintf(msg, sizeof(msg),
+            "{\"error\":{\"message\":\"This model's maximum context length is %u tokens (max prompt %u). "
+            "However, your request resulted in %zu tokens.\","
+            "\"type\":\"invalid_request_error\",\"param\":\"messages\",\"code\":\"context_length_exceeded\"}}",
+            max_ctx, max_prompt, n_toks);
+    }
+    sent_ok = send_http_json(fd, 400, "Bad Request", std::string(msg), req.keep_alive);
+    return false;
+}
+
 static bool handle_openai_chat(int fd, ServerCtx* sc, const HttpRequest& req, bool adopt_tok) {
     TokGuard tg(sc->worker, adopt_tok);
     ParsedPrompt pp = sc->tok_client->parse_and_tokenize(req.body, "openai");
     if (!pp.ok) {
         return send_http_json(fd, 400, "Bad Request", "{\"error\":\"" + json_escape(pp.error) + "\"}", req.keep_alive);
     }
+    bool ctx_sent_ok = false;
+    if (!check_prompt_ctx_limit(fd, sc, req, pp.ids.size(), false, ctx_sent_ok)) return ctx_sent_ok;
 
     auto greq = std::make_shared<GenRequest>();
     greq->prompt_ids = std::move(pp.ids);
@@ -1225,7 +1316,11 @@ static bool handle_openai_chat(int fd, ServerCtx* sc, const HttpRequest& req, bo
         if (!send_sse_headers(fd, req.keep_alive)) { greq->cancelled.store(true); return false; }
         bool first_delta = true;
         StreamEvent ev;
-        while (greq->pop_event(ev)) {
+        while (true) {
+            if (!greq->pop_event_for(ev, 10000)) {
+                if (!send_chunk(fd, ": keep-alive\n\n")) { greq->cancelled.store(true); return false; }
+                continue;
+            }
             pt = ev.prompt_tokens; ct = ev.cached_tokens; gt = ev.gen_tokens;
             if (ev.type == StreamEvent::TOKENS) {
                 std::string sse_batch;
@@ -1374,6 +1469,8 @@ static bool handle_openai_completions(int fd, ServerCtx* sc, const HttpRequest& 
     if (!pp.ok) {
         return send_http_json(fd, 400, "Bad Request", "{\"error\":\"" + json_escape(pp.error) + "\"}", req.keep_alive);
     }
+    bool ctx_sent_ok = false;
+    if (!check_prompt_ctx_limit(fd, sc, req, pp.ids.size(), false, ctx_sent_ok)) return ctx_sent_ok;
 
     auto greq = std::make_shared<GenRequest>();
     greq->prompt_ids = std::move(pp.ids);
@@ -1393,7 +1490,11 @@ static bool handle_openai_completions(int fd, ServerCtx* sc, const HttpRequest& 
     if (pp.stream) {
         if (!send_sse_headers(fd, req.keep_alive)) { greq->cancelled.store(true); return false; }
         StreamEvent ev;
-        while (greq->pop_event(ev)) {
+        while (true) {
+            if (!greq->pop_event_for(ev, 10000)) {
+                if (!send_chunk(fd, ": keep-alive\n\n")) { greq->cancelled.store(true); return false; }
+                continue;
+            }
             pt = ev.prompt_tokens; ct = ev.cached_tokens; gt = ev.gen_tokens;
             if (ev.type == StreamEvent::TOKENS) {
                 std::string delta;
@@ -1496,6 +1597,8 @@ static bool handle_anthropic_messages(int fd, ServerCtx* sc, const HttpRequest& 
     if (!pp.ok) {
         return send_http_json(fd, 400, "Bad Request", "{\"error\":\"" + json_escape(pp.error) + "\"}", req.keep_alive);
     }
+    bool ctx_sent_ok = false;
+    if (!check_prompt_ctx_limit(fd, sc, req, pp.ids.size(), true, ctx_sent_ok)) return ctx_sent_ok;
 
     auto greq = std::make_shared<GenRequest>();
     greq->prompt_ids = std::move(pp.ids);
@@ -1523,7 +1626,11 @@ static bool handle_anthropic_messages(int fd, ServerCtx* sc, const HttpRequest& 
         int cur_btype = -1; // 0=thinking, 1=text
         std::string content_tail;
         StreamEvent ev;
-        while (greq->pop_event(ev)) {
+        while (true) {
+            if (!greq->pop_event_for(ev, 10000)) {
+                if (!send_chunk(fd, ": keep-alive\n\n")) { greq->cancelled.store(true); return false; }
+                continue;
+            }
             pt = ev.prompt_tokens; ct = ev.cached_tokens; gt = ev.gen_tokens;
             if (ev.type == StreamEvent::TOKENS) {
                 std::string sse_batch;
@@ -1765,7 +1872,7 @@ int main(int argc, char** argv) {
     int port              = getenv("NEMOCHONK_PORT") ? atoi(getenv("NEMOCHONK_PORT"))
                           : (getenv("PORT") ? atoi(getenv("PORT")) : 8112);
     uint32_t max_ctx      = getenv("NEMOCHONK_MAX_CTX") ? (uint32_t)atoi(getenv("NEMOCHONK_MAX_CTX"))
-                          : (getenv("MAX_CTX") ? (uint32_t)atoi(getenv("MAX_CTX")) : 24576u);
+                          : (getenv("MAX_CTX") ? (uint32_t)atoi(getenv("MAX_CTX")) : 1048576u);
     uint32_t slots        = getenv("NEMOCHONK_SLOTS") ? (uint32_t)atoi(getenv("NEMOCHONK_SLOTS")) : 64u;
     int mtp_depth         = getenv("NEMOCHONK_MTP_DEPTH") ? atoi(getenv("NEMOCHONK_MTP_DEPTH")) : 3;
     int batch_k           = getenv("NEMOCHONK_BATCH_K") ? atoi(getenv("NEMOCHONK_BATCH_K")) : -1;
